@@ -638,7 +638,7 @@ function openSpecies(id) {
     ${sights.map(x => `<div class="sight">${sights.length > 1 ? `<button class="star${x === cov ? ' on' : ''}" data-cover="${x.id}" aria-pressed="${x === cov}" aria-label="${x === cov ? 'Photo de la carte' : 'Mettre cette photo sur la carte'}">${x === cov ? '★' : '☆'}</button>` : ''}<img src="${thumbUrl(x)}" alt=""><div><b>${esc(fmtDate(x.date))}</b><br>
       <span class="sub">${x.lat != null ? `${x.lat.toFixed(4)}, ${x.lng.toFixed(4)}${x.acc ? ` (±${x.acc} m)` : ''}` : 'Sans position GPS'}</span></div>
       ${x.lat != null ? `<button class="x" data-go="${x.id}">Carte</button>` : `<button class="x" data-place="${x.id}">Placer</button>`}<button class="x" data-del="${x.id}">Suppr.</button></div>`).join('')}
-    <div class="row"><button class="btn wide alt" id="closeS">Fermer</button></div>`,
+    <div class="row stick"><button class="btn wide alt" id="closeS">Fermer</button></div>`,
     null, cov && cov.photo ? [hero] : []);
   $('#closeS').onclick = closeSheet;
   if ($('#mkstats')) $('#mkstats').onclick = () => completeSpecies(s);
@@ -1231,6 +1231,8 @@ async function autoResolve(manual) {
   if (left && (manual || solved)) toast(`${left} mystère${left > 1 ? 's' : ''} trop difficile${left > 1 ? 's' : ''} : ouvre-le${left > 1 ? 's' : ''} dans le VivaDex pour l'identifier toi-même.`);
 }
 addEventListener('online', () => setTimeout(() => autoResolve(false), 1500));
+// Retour sur l'appli (téléphone rallumé, réseau retrouvé entre-temps).
+document.addEventListener('visibilitychange', () => { if (!document.hidden && SI.some(s => s.pending)) setTimeout(() => autoResolve(false), 1000); });
 function noKey() {
   const p = pend;
   sheet(`<img class="hero" src="${p.preview}" alt="">

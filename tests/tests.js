@@ -280,6 +280,39 @@ test('carte : GPS imprécis, correction proposée ; GPS précis, rien', async ()
 });
 test('carte : « me recentrer »', async () => { await neuf(); await bouge([0, 0], 4); tap('#locate'); await until(() => Math.abs(V.map.getCenter().lat - 48.8566) < .01, 'recentrage'); GPS.pos = null; tap('#locate'); await until(() => toasts().includes('localisation est bloquée'), 'message refus'); });
 
+/* ===== Étape 6 : téléphone (cadre de 360 x 800, comme un Galaxy S21) ===== */
+// Cherche les boutons trop petits, les textes minuscules et ce qui déborde.
+function controle(ou) {
+  const pb = [], racine = q(ou), w = F.innerWidth;
+  for (const e of racine.querySelectorAll('button,a,input,select,label.switch')) {
+    if (e.closest('.leaflet-control-attribution') || !e.offsetParent && F.getComputedStyle(e).position !== 'fixed' || e.type === 'checkbox') continue;
+    const r = e.getBoundingClientRect(); if (r.width < 47.5 || r.height < 47.5) pb.push(`petit ${Math.round(r.width)}x${Math.round(r.height)} ${e.id || e.className || e.textContent.slice(0, 20)}`);
+    if (r.right > w + 1 && !e.closest('.chips,.mys-list')) pb.push('dépasse à droite ' + (e.id || e.className));
+  }
+  for (const e of racine.querySelectorAll('*')) if ([...e.childNodes].some(n => n.nodeType === 3 && n.textContent.trim()) && e.offsetParent && parseFloat(F.getComputedStyle(e).fontSize) < 12) pb.push('texte ' + F.getComputedStyle(e).fontSize + ' ' + e.textContent.slice(0, 20));
+  if (racine.scrollWidth > racine.clientWidth + 1) pb.push('défile sur le côté');
+  return [...new Set(pb)];
+}
+test('téléphone : tous les écrans et toutes les feuilles, boutons de 48 px et textes lisibles', async () => {
+  await neuf(); eq([F.innerWidth, F.innerHeight], [360, 800]); await fictive(9, 3, { mystere: true, t0: Date.now() - 40 * 864e5 }); const pb = [], voir = async (n, s) => { await W(40); for (const x of controle(s)) pb.push(n + ' : ' + x); };
+  V.LS.set('local', { region: 'Test', especes: [{ nom: 'Hérisson', scientifique: 'Erinaceus', categorie: 'mammifere', rarete: 'commune', indice: 'Haies' }] }); V.refresh();
+  for (const v of ['carte', 'dex', 'profil']) { F.location.hash = v; await W(60); await voir(v, '#v-' + v); const nav = q('nav').getBoundingClientRect(); ok(q('#v-' + v).getBoundingClientRect().bottom <= nav.top + 1, v + ' passe sous la barre'); }
+  await voir('barre', 'nav'); const feuille = async (n, f) => { await f(); await voir(n, '#sheet'); V.closeSheet(); await W(30); };
+  await feuille('fiche', () => V.openSpecies(V.SP[0].id)); await feuille('mystère', () => V.openMystery(V.mysteries()[0].id)); await feuille('aperçu', () => V.openPin(V.SI[0])); await feuille('filtres', () => tap('#filter')); await feuille('à découvrir', () => { F.location.hash = 'dex'; return W(60).then(() => tap('[data-todo]')); });
+  IA.rep = fiche({ confiance: 50 }); await photo(); await attendFeuille('.choice'); await voir('choix', '#sheet'); tap('[data-choix="0"]'); await attendFeuille('#ok'); await voir('résultat', '#sheet'); tap('#fix'); await voir('correction', '#sheet'); V.closeSheet(); await W(100);
+  IA.status = 429; await photo(); await attendFeuille('#later'); await voir('erreur', '#sheet'); tap('#later'); await W(100); eq(pb, []);
+});
+test('téléphone : les boutons de la carte sont dans la zone du pouce', async () => { await neuf(); F.location.hash = 'carte'; await W(60); for (const b of ['#filter', '#locate', '#fitall', '#shoot']) { const r = q(b).getBoundingClientRect(); ok(r.top > 400 && r.bottom <= 800, b + ' ' + r.top); } });
+test('téléphone : fiche installable', async () => {
+  const m = await (await fetch('../manifest.webmanifest')).json(); eq(m.display, 'standalone'); ok(m.name && m.start_url && m.icons.some(i => i.sizes === '192x192') && m.icons.some(i => i.sizes === '512x512'));
+  for (const i of m.icons) { const b = await createImageBitmap(await (await fetch('../' + i.src)).blob()); eq(b.width + 'x' + b.height, i.sizes); }
+});
+test('téléphone : mystères identifiés tout seuls au retour du réseau', async () => {
+  await neuf(); reseau(false); for (let i = 0; i < 2; i++) { const n = V.SI.length; await photo('cam', await image(300 + i, 200)); await until(() => V.SI.length > n, 'mystère'); } eq([V.mysteries().length, IA.appels.length], [2, 0]);
+  IA.rep = n => n === 1 ? 'illisible {' : fiche(); reseau(true); F.dispatchEvent(new F.Event('online')); await until(() => V.SP.length === 1, 'identification', 8000); eq(V.mysteries().length, 1, 'le raté ne bloque pas l\'autre');
+  IA.rep = fiche(); D.dispatchEvent(new F.Event('visibilitychange')); await until(() => !V.mysteries().length, 'retour sur l\'appli', 8000); eq(V.spSightings(V.SP[0].id).length, 2);
+});
+
 /* ----- lancement ----- */
 (async () => {
   const seul = new URLSearchParams(location.search).get('seul') || '', out = document.getElementById('out'), res = { ok: 0, ko: [] };
