@@ -229,6 +229,22 @@ a{color:var(--leaf)}
 .goldtag.big1{display:inline-block;font-size:14px;padding:4px 12px;margin-top:6px}
 .switch{display:flex;justify-content:space-between;align-items:center;min-height:48px;font-weight:800}
 .switch input{width:28px;height:28px;accent-color:var(--leaf)}
+/* Groupes, aperçu, filtres et placement à la main */
+.group{width:100%;height:100%;border-radius:50%;background:#ffd23f;color:#1d1b16;border:3px solid #1d1b16;box-shadow:3px 3px 0 #1d1b16;display:grid;place-items:center;font:400 21px "Lilita One",Fredoka,sans-serif;animation:pop .3s both}
+.round.actif{background:var(--sun)}
+.round.busy svg{animation:sp 1s linear infinite}
+.tc.mini .tc-in{display:grid;grid-template-columns:112px minmax(0,1fr);gap:14px;align-items:center}
+.tc.mini img{width:112px;height:112px;object-fit:cover;border-radius:12px;display:block}
+.mtags{display:flex;gap:6px;margin-top:6px;flex-wrap:wrap}
+.fh{font-size:17px;margin:14px 0 2px}
+.chips.wraps{flex-wrap:wrap;overflow:visible}
+.dates{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.pile{display:grid;gap:8px;margin-top:12px}
+.choice.pil{grid-template-columns:52px minmax(0,1fr)}.pil img{grid-row:1/3;width:52px;height:52px;border-radius:10px;object-fit:cover}.pil .sub{grid-column:2}
+#aim,#placebar{display:none}
+.placing #aim{display:block;position:absolute;left:50%;top:50%;width:54px;height:69px;margin:-69px 0 0 -27px;z-index:600;pointer-events:none}
+.placing #placebar{display:block;position:absolute;left:10px;right:10px;bottom:46px;z-index:600;background:var(--card);border-radius:18px;padding:12px 14px;box-shadow:0 6px 18px #0005}
+.placing .mapbtns #filter,.placing .mapbtns #fitall,.placing .maptag{display:none}
 /* Mystères */
 .mysbox{background:var(--card);border-radius:18px;padding:12px 14px;margin:4px 0 12px;border:2px dashed var(--leaf)}
 .mys-top{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}
@@ -257,9 +273,12 @@ a{color:var(--leaf)}
   <div id="map" aria-label="Carte de tes trouvailles"></div>
   <div class="maptag"><b id="mapcount">0</b> <span class="sub">trouvailles</span></div>
   <div class="mapbtns">
-    <button class="round" id="locate" aria-label="Me localiser"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="4"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/></svg></button>
+    <button class="round" id="filter" aria-label="Filtrer la carte"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 5h18l-7 8v6l-4 2v-8z"/></svg></button>
+    <button class="round" id="locate" aria-label="Me recentrer"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="4"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/></svg></button>
     <button class="round" id="fitall" aria-label="Voir toutes mes trouvailles"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg></button>
   </div>
+  <svg id="aim" viewBox="0 0 54 69"><path d="M27 67C12 46 5 38 5 26a22 22 0 0 1 44 0c0 12-7 20-22 41z" fill="#f2b134" stroke="#1d1b16" stroke-width="3"/><circle cx="27" cy="26" r="8" fill="#fff" stroke="#1d1b16" stroke-width="3"/></svg>
+  <div id="placebar"><b>Bouge la carte pour mettre la pointe au bon endroit.</b><div class="row"><button class="btn alt" id="pno">Annuler</button><button class="btn sun" id="pyes">Placer ici</button></div></div>
 </section>
 
 <section class="view" id="v-dex">

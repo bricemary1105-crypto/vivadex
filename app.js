@@ -298,6 +298,7 @@ function route() {
   if ($('#sheet').classList.contains('on') && !pend) { sheetHist = false; closeSheet(true); }
   for (const x of VIEWS) $('#v-' + x).classList.toggle('on', x === v);
   document.querySelectorAll('nav a[data-v]').forEach(a => a.classList.toggle('on', a.dataset.v === v));
+  if (v !== 'carte' && placing) stopPlace();
   if (v === 'carte' && map) setTimeout(() => map.invalidateSize(), 50);
   if (v === 'dex') renderDex();
   if (v === 'profil') { renderProfile(); $('#son').checked = soundOn(); $('#key').value = LS.get('key', ''); $('#model').value = LS.get('model', DEFAULT_MODEL); }
@@ -311,39 +312,174 @@ function initMap() {
   map = L.map('map', { zoomControl: false, attributionControl: true }).setView([46.6, 2.4], 5);
   L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, className: 'toon', attribution: '© OpenStreetMap' }).addTo(map);
   layer = L.layerGroup().addTo(map);
+  map.on('moveend', showPins);
+  map.on('click', e => { if (placing) map.panTo(e.latlng); });
+}
+/* Filtres de la carte (type, rareté, date). */
+const noFil = () => ({ cat: '', rar: '', jours: 0, du: '', au: '' });
+let FIL = noFil(), mapSI = [], byId = new Map(), groups = { zoom: null, list: [] };
+const marks = new Map();
+const filOn = () => !!(FIL.cat || FIL.rar || FIL.jours || FIL.du || FIL.au);
+function passes(s) {
+  const sp = byId.get(s.speciesId);
+  if (FIL.cat === '__mys' ? !s.pending : FIL.cat && (s.pending || !sp || sp.cat !== FIL.cat)) return false;
+  if (FIL.rar && (s.pending || !sp || sp.rarete !== FIL.rar)) return false;
+  if (FIL.jours && s.date < Date.now() - FIL.jours * DAY) return false;
+  if (FIL.du && s.date < new Date(FIL.du + 'T00:00').getTime()) return false;
+  if (FIL.au && s.date > new Date(FIL.au + 'T23:59:59.999').getTime()) return false;
+  return true;
 }
 function drawPins() {
-  $('#mapcount').textContent = SI.length;
-  if (!map) return;
-  layer.clearLayers();
-  const byId = Object.fromEntries(SP.map(s => [s.id, s]));
-  for (const s of SI) {
+  byId = new Map(SP.map(s => [s.id, s]));
+  mapSI = SI.filter(passes);
+  $('#mapcount').textContent = filOn() ? `${mapSI.length}/${SI.length}` : SI.length;
+  $('#filter').classList.toggle('actif', filOn());
+  groups.zoom = null;
+  showPins();
+}
+/* Regroupe les épingles à moins de 58 px l'une de l'autre, au zoom actuel. */
+function makeGroups(z) {
+  const R = 58, grid = new Map(), list = [];
+  for (const s of mapSI) {
     if (s.lat == null) continue;
-    const sp = byId[s.speciesId];
-    const cls = s.pending ? 'pin mys' : `pin r-${esc(sp ? sp.rarete : 'commune')}${sp && sp.doree ? ' doree' : ''}`;
-    const icon = L.divIcon({ className: '', html: `<div class="${cls}"><img src="${thumbUrl(s)}" alt="">${s.pending ? '<b>?</b>' : ''}</div>`, iconSize: [54, 54], iconAnchor: [27, 69] });
-    L.marker([s.lat, s.lng], { icon, title: s.pending ? 'Mystère à identifier' : sp ? sp.nom : '' }).addTo(layer)
-      .on('click', () => s.pending ? openMystery(s.id) : openSpecies(s.speciesId));
+    const p = map.project([s.lat, s.lng], z), gx = Math.floor(p.x / R), gy = Math.floor(p.y / R);
+    let best = null, bd = R;
+    for (let i = -1; i <= 1; i++) for (let j = -1; j <= 1; j++) for (const g of grid.get((gx + i) + ',' + (gy + j)) || []) { const d = Math.hypot(g.x - p.x, g.y - p.y); if (d < bd) { bd = d; best = g; } }
+    if (best) best.l.push(s);
+    else { const g = { x: p.x, y: p.y, l: [s] }, k = gx + ',' + gy; if (!grid.has(k)) grid.set(k, []); grid.get(k).push(g); list.push(g); }
   }
+  groups = { zoom: z, list };
+}
+// Ne dessine que ce qui est à l'écran, et garde les épingles déjà posées (rapide même avec des milliers de trouvailles).
+function showPins() {
+  if (!map) return;
+  const z = map.getZoom();
+  if (groups.zoom !== z) makeGroups(z);
+  const b = map.getPixelBounds(), keep = new Set();
+  for (const g of groups.list) {
+    if (g.x < b.min.x - 90 || g.x > b.max.x + 90 || g.y < b.min.y - 90 || g.y > b.max.y + 120) continue;
+    const s = g.l[0], sp = byId.get(s.speciesId), n = g.l.length;
+    const key = n > 1 ? `g${z}|${s.id}|${n}|${g.l[n - 1].id}` : `s${s.id}|${s.lat}|${s.lng}|${s.pending ? '?' : sp ? sp.rarete + !!sp.doree : ''}`;
+    keep.add(key);
+    if (marks.has(key)) continue;
+    let m;
+    if (n > 1) {
+      const d = n < 10 ? 52 : n < 100 ? 60 : 70;
+      m = L.marker(map.unproject([g.x, g.y], z), { title: `${n} trouvailles`, icon: L.divIcon({ className: '', html: `<div class="group">${n}</div>`, iconSize: [d, d] }) }).on('click', () => openGroup(g.l));
+    } else {
+      const cls = s.pending ? 'pin mys' : `pin r-${esc(sp ? sp.rarete : 'commune')}${sp && sp.doree ? ' doree' : ''}`;
+      m = L.marker([s.lat, s.lng], { title: s.pending ? 'Mystère à identifier' : sp ? sp.nom : '', icon: L.divIcon({ className: '', html: `<div class="${cls}"><img src="${thumbUrl(s)}" alt="">${s.pending ? '<b>?</b>' : ''}</div>`, iconSize: [54, 54], iconAnchor: [27, 69] }) })
+        .on('click', () => openPin(s));
+    }
+    marks.set(key, m.addTo(layer));
+  }
+  for (const [k, m] of marks) if (!keep.has(k)) { m.remove(); marks.delete(k); }
+}
+function openGroup(l) {
+  if (placing) return;
+  const b = L.latLngBounds(l.map(s => [s.lat, s.lng]));
+  // Encore de la place pour zoomer et des endroits différents : on zoome. Sinon, la liste.
+  if (map.getZoom() < 18 && map.distance(b.getSouthWest(), b.getNorthEast()) > 15) return map.fitBounds(b, { padding: [60, 60], maxZoom: Math.max(map.getZoom() + 1, 18) });
+  sheet(`<h2>${l.length} trouvailles ici</h2><div class="pile">${l.map(s => { const sp = byId.get(s.speciesId); return `<button class="choice pil" data-s="${s.id}"><img src="${thumbUrl(s)}" alt=""><b>${s.pending ? 'Mystère' : esc(sp ? sp.nom : '')}</b><span class="sub">${esc(new Date(s.date).toLocaleDateString('fr-FR'))}</span></button>`; }).join('')}</div>`);
+  $('#sheetbody').onclick = e => { const c = e.target.closest('[data-s]'), s = c && SI.find(x => x.id === +c.dataset.s); if (s) openPin(s); };
+}
+// Aperçu de la carte à collectionner quand on touche une épingle.
+function openPin(s) {
+  if (placing) return;
+  if (s.pending) return openMystery(s.id);
+  const sp = SP.find(x => x.id === s.speciesId);
+  if (!sp) return;
+  const o = RAR[sp.rarete]?.o ?? 0, n = spSightings(sp.id).length, t = tierOf(n);
+  sheet(`<div class="tc mini r-${esc(sp.rarete)}${t ? ' tier-' + t[1] : ''}${sp.doree ? ' doree' : ''}"><div class="tc-in"><img src="${thumbUrl(s)}" alt="">
+      <div><span class="tc-name">${esc(sp.nom)}</span><div class="tc-stars" aria-label="${esc(RAR[sp.rarete]?.n || '')}">${'★'.repeat(o + 1)}${'☆'.repeat(3 - o)}</div>
+      <span class="sub">${esc(CATN[sp.cat] || '')} · vu ${n} fois</span><div class="mtags">${t ? `<span class="medal m-${t[1]}">${t[2]}</span>` : ''}${sp.doree ? '<span class="goldtag">Dorée</span>' : ''}</div></div></div></div>
+    <p class="sub" style="text-align:center;margin:10px 0 0">${esc(fmtDate(s.date))}${s.manuel ? ' · placée à la main' : s.acc ? ` · ± ${s.acc} m` : ''}</p>
+    <div class="row"><button class="btn sun wide" id="full">Voir la carte complète</button></div>
+    <div class="row"><button class="btn alt" id="mv">Déplacer l'épingle</button><button class="btn alt" id="closeS">Fermer</button></div>`);
+  $('#full').onclick = () => openSpecies(sp.id);
+  $('#mv').onclick = () => startPlace(s);
+  $('#closeS').onclick = closeSheet;
+}
+$('#filter').onclick = openFilters;
+function openFilters() {
+  const cats = new Set(SP.map(s => s.cat));
+  const chip = (k, v, n) => `<button class="chip ${String(FIL[k]) === String(v) ? 'on' : ''}" data-f="${k}" data-v="${v}">${n}</button>`;
+  const draw = () => {
+    sheet(`<h2>Filtrer la carte</h2>
+      <h3 class="fh">Type</h3><div class="chips wraps">${chip('cat', '', 'Tous')}${CATS.filter(([c]) => cats.has(c)).map(([c, n]) => chip('cat', c, n)).join('')}${mysteries().length ? chip('cat', '__mys', 'Mystères') : ''}</div>
+      <h3 class="fh">Rareté</h3><div class="chips wraps">${chip('rar', '', 'Toutes')}${Object.entries(RAR).map(([k, v]) => chip('rar', k, v.n)).join('')}</div>
+      <h3 class="fh">Date</h3><div class="chips wraps">${[[0, 'Toutes'], [7, '7 jours'], [30, '30 jours'], [365, '12 mois']].map(([v, n]) => chip('jours', v, n)).join('')}</div>
+      <div class="dates"><label class="f">Du<input class="i" type="date" id="fdu" value="${esc(FIL.du)}"></label><label class="f">Au<input class="i" type="date" id="fau" value="${esc(FIL.au)}"></label></div>
+      <div class="row"><button class="btn alt" id="fzero">Tout afficher</button><button class="btn sun" id="fok">Voir ${plur(mapSI.length, 'trouvaille')}</button></div>`);
+    $('#sheetbody').onclick = e => { const c = e.target.closest('[data-f]'); if (!c) return; const k = c.dataset.f; FIL[k] = k === 'jours' ? +c.dataset.v : c.dataset.v; if (k === 'jours') FIL.du = FIL.au = ''; upd(); };
+    $('#fdu').onchange = $('#fau').onchange = () => { FIL.du = $('#fdu').value; FIL.au = $('#fau').value; FIL.jours = 0; upd(); };
+    $('#fzero').onclick = () => { FIL = noFil(); drawPins(); closeSheet(); fitAll(); };
+    $('#fok').onclick = () => { closeSheet(); fitAll(); };
+  };
+  const upd = () => { const y = $('#sheet').scrollTop; drawPins(); draw(); $('#sheet').scrollTop = y; };
+  draw();
+}
+// Montre une trouvaille sur la carte (et enlève le filtre s'il la cache).
+function showOnMap(s, zoom) {
+  if (!map || s.lat == null) return;
+  if (!passes(s)) { FIL = noFil(); drawPins(); }
+  nav('carte').then(() => setTimeout(() => map.setView([s.lat, s.lng], zoom), 150));
+}
+/* Placer une épingle à la main : on bouge la carte sous le viseur. */
+let placing = null;
+function startPlace(s) {
+  closeSheet();
+  if (!map) return toast("La carte n'est pas chargée. Réessaie avec du réseau.");
+  nav('carte').then(() => {
+    placing = s;
+    $('#v-carte').classList.add('placing');
+    setTimeout(() => {
+      if (s.lat != null) map.setView([s.lat, s.lng], Math.max(16, map.getZoom()));
+      else if (meDot) map.setView(meDot.getLatLng(), 16);
+    }, 120);
+  });
+}
+function stopPlace() { placing = null; $('#v-carte').classList.remove('placing'); }
+$('#pno').onclick = stopPlace;
+$('#pyes').onclick = async () => {
+  const s = placing, c = map.getCenter().wrap(), old = { lat: s.lat, lng: s.lng, acc: s.acc, manuel: s.manuel };
+  if (!SI.includes(s)) return stopPlace();
+  Object.assign(s, { lat: c.lat, lng: c.lng, acc: null, manuel: true });
+  try { await put('sightings', s); } catch { Object.assign(s, old); return toast("Impossible d'enregistrer. Le téléphone est peut-être plein."); }
+  stopPlace();
+  if (!passes(s)) FIL = noFil();
+  refresh(); buzz(25); toast('Épingle placée.', true);
+};
+// Après une capture sans GPS, ou avec une position trop vague.
+function askPlace(s, next) {
+  sheet(`<h2>Où l'as-tu trouvé ?</h2><p>${s.lat == null ? "Je n'ai pas de position GPS pour cette photo. Elle n'apparaît pas encore sur la carte." : `Le GPS est imprécis (± ${s.acc} m). Tu peux corriger l'endroit.`}</p>
+    <div class="row"><button class="btn sun wide" id="pl">Placer à la main</button></div><div class="row"><button class="btn alt wide" id="pnon">${s.lat == null ? 'Plus tard' : 'Garder comme ça'}</button></div>`);
+  $('#pl').onclick = () => startPlace(s);
+  $('#pnon').onclick = () => { closeSheet(); next(); };
 }
 function fitAll() {
-  const p = SI.filter(s => s.lat != null).map(s => [s.lat, s.lng]);
+  const p = mapSI.filter(s => s.lat != null).map(s => [s.lat, s.lng]);
   if (!map) return;
   if (p.length === 1) map.setView(p[0], 15);
   else if (p.length) map.fitBounds(p, { padding: [50, 50], maxZoom: 16 });
 }
+let geoNo = false; // localisation refusée par le joueur
 function getPos(timeout = 15000) {
   return new Promise(res => {
     if (!navigator.geolocation) return res(null);
     navigator.geolocation.getCurrentPosition(
-      p => res({ lat: p.coords.latitude, lng: p.coords.longitude, acc: Math.round(p.coords.accuracy) }),
-      () => res(null), { enableHighAccuracy: true, timeout, maximumAge: 30000 });
+      p => { geoNo = false; res({ lat: p.coords.latitude, lng: p.coords.longitude, acc: Math.round(p.coords.accuracy) }); },
+      e => { geoNo = e && e.code === 1; res(null); }, { enableHighAccuracy: true, timeout, maximumAge: 30000 });
   });
 }
 $('#locate').onclick = async () => {
+  if (!map) return toast("La carte n'est pas chargée. Réessaie avec du réseau.");
+  if (meDot) map.setView(meDot.getLatLng(), Math.max(15, map.getZoom())); // tout de suite, puis on affine
+  $('#locate').classList.add('busy');
   const p = await getPos();
-  if (!p) return toast("Position introuvable. Autorise la localisation pour VivaDex.");
-  if (!map) return;
+  $('#locate').classList.remove('busy');
+  if (!p) return toast(geoNo ? "La localisation est bloquée. Autorise-la dans les réglages du site, ou place tes épingles à la main." : "Position introuvable. Va dans un endroit dégagé puis réessaie.");
+  if (p.acc > 100) toast(`Position approximative (± ${p.acc} m).`);
   map.setView([p.lat, p.lng], 16);
   if (meDot) meDot.remove();
   meDot = L.circleMarker([p.lat, p.lng], { radius: 10, color: '#1d1b16', weight: 4, fillColor: '#2b6fd6', fillOpacity: 1 }).addTo(map);
@@ -501,7 +637,7 @@ function openSpecies(id) {
     ${sights.length > 1 ? `<p class="note" style="margin:0 0 6px">Touche l'étoile pour choisir la photo de la carte.</p>` : ''}
     ${sights.map(x => `<div class="sight">${sights.length > 1 ? `<button class="star${x === cov ? ' on' : ''}" data-cover="${x.id}" aria-pressed="${x === cov}" aria-label="${x === cov ? 'Photo de la carte' : 'Mettre cette photo sur la carte'}">${x === cov ? '★' : '☆'}</button>` : ''}<img src="${thumbUrl(x)}" alt=""><div><b>${esc(fmtDate(x.date))}</b><br>
       <span class="sub">${x.lat != null ? `${x.lat.toFixed(4)}, ${x.lng.toFixed(4)}${x.acc ? ` (±${x.acc} m)` : ''}` : 'Sans position GPS'}</span></div>
-      ${x.lat != null ? `<button class="x" data-go="${x.id}">Carte</button>` : ''}<button class="x" data-del="${x.id}">Suppr.</button></div>`).join('')}
+      ${x.lat != null ? `<button class="x" data-go="${x.id}">Carte</button>` : `<button class="x" data-place="${x.id}">Placer</button>`}<button class="x" data-del="${x.id}">Suppr.</button></div>`).join('')}
     <div class="row"><button class="btn wide alt" id="closeS">Fermer</button></div>`,
     null, cov && cov.photo ? [hero] : []);
   $('#closeS').onclick = closeSheet;
@@ -511,8 +647,10 @@ function openSpecies(id) {
     if (go) {
       const x = SI.find(y => y.id === +go.dataset.go);
       closeSheet();
-      if (x) nav('carte').then(() => setTimeout(() => map && map.setView([x.lat, x.lng], 17), 120));
+      if (x) showOnMap(x, 17);
     }
+    const pl = e.target.closest('[data-place]');
+    if (pl) { const x = SI.find(y => y.id === +pl.dataset.place); if (x) startPlace(x); }
     if (dl) askDelete(+dl.dataset.del, s);
     const cv = e.target.closest('[data-cover]');
     if (cv && +cv.dataset.cover !== (cov && cov.id)) {
@@ -999,6 +1137,7 @@ function storageFail(p, retry) {
 }
 async function capture(file, fromGallery) {
   if (importing) return toast("Attends la fin de l'import.");
+  stopPlace();
   const tok = {}, old = pend; // old : photo ratée qu'on est en train de reprendre
   capToken = tok;
   sheet(`<div class="spin"></div><p style="text-align:center">Préparation de la photo…</p>`, () => { if (capToken === tok) capToken = null; dropPend(old); });
@@ -1043,11 +1182,13 @@ function openMystery(sid) {
     ${s.note ? `<p>${esc(s.note)}</p>` : ''}
     ${s.choix && s.choix.length ? `${s.choix.some(c => noEat(c.categorie)) ? NOEAT : ''}<p style="margin:10px 0 0"><b>VivaDex hésite. C'est lequel ?</b></p>${choiceBtns(s.choix)}` : ''}
     <div class="row">${LS.get('key', '') ? `<button class="btn sun" id="mid">${s.choix || s.note ? "Relancer l'analyse" : 'Identifier maintenant'}</button>` : ''}<button class="btn alt" id="mname">Écrire le nom moi-même</button></div>
+    <div class="row"><button class="btn alt wide" id="mpl">${s.lat == null ? 'Placer sur la carte' : "Déplacer l'épingle"}</button></div>
     <div class="row"><button class="btn alt" id="mx">Fermer</button><button class="btn" style="background:#b3261e" id="mdel">Supprimer</button></div>`, null, [img]);
   const go = fn => { pend = mysteryPend(s); fn(); };
   if ($('#mid')) $('#mid').onclick = () => go(() => navigator.onLine ? identify() : keepMystery());
   onChoice(s.choix, c => LS.get('key', '') ? go(() => navigator.onLine ? identify(c) : keepMystery()) : toast('Ajoute ta clé Gemini dans Profil.'));
   $('#mname').onclick = () => go(manualForm);
+  $('#mpl').onclick = () => startPlace(s);
   $('#mx').onclick = closeSheet;
   $('#mdel').onclick = async () => {
     try { await del('sightings', s.id); } catch { return toast("Impossible de supprimer pour le moment."); }
@@ -1310,7 +1451,7 @@ async function commit(r, p) {
   return { sp, isNew, pos, s, beforeL, beforeB, beforeLocal, count: spSightings(id).length };
 }
 function celebrate(info, navigate, prefix) {
-  const { sp, isNew, pos, beforeL, beforeB, beforeLocal, count } = info;
+  const { sp, isNew, pos, s, beforeL, beforeB, beforeLocal, count } = info;
   const xp = RAR[sp.rarete].xp * (sp.doree ? 2 : 1);
   const msgs = [], later = (msg, gold) => msgs.push([msg, gold]);
   later(prefix ? `${prefix}${sp.nom} !` : isNew ? `Nouvelle espèce : ${sp.nom} ! +${xp} XP` : `Observation ajoutée : ${sp.nom}. +10 XP`, isNew);
@@ -1319,7 +1460,7 @@ function celebrate(info, navigate, prefix) {
   const ev = [], t = isNew ? null : TIERS.find(x => x[0] === count);
   if (t) { later(`Ta carte ${sp.nom} passe au niveau ${t[2]} !`, true); ev.push({ cls: 'w-' + t[1], pic: `<div class="medalbig m-${t[1]}">★</div>`, t: `Carte ${t[2]}`, s: sp.nom }); }
   if (localFound().some(it => !beforeLocal.has(it.nom))) later('Une case de ta région est découverte !', true);
-  if (navigate && !pos) later("Pas de position GPS : cette trouvaille n'apparaît pas sur la carte.");
+
   const L = levelOf(xpTotal());
   const titre = TITLES[Math.min(L - 1, TITLES.length - 1)];
   if (L > beforeL) { later(`Niveau ${L} ! Tu es maintenant ${titre}.`, true); ev.unshift({ pic: `<div class="medalbig lv">${L}</div>`, t: `Niveau ${L}`, s: titre }); }
@@ -1330,8 +1471,8 @@ function celebrate(info, navigate, prefix) {
   // Les messages arrivent après l'animation, l'un après l'autre.
   Promise.resolve(show).then(() => msgs.forEach(([m, g], i) => i ? setTimeout(() => toast(m, g), i * 700) : toast(m, g)));
   if (!navigate) return;
-  if (isNew) nav('dex').then(() => setTimeout(() => openSpecies(sp.id), 200));
-  else if (pos && map) nav('carte').then(() => setTimeout(() => map.setView([pos.lat, pos.lng], 16), 150));
+  const suite = () => isNew || !map || s.lat == null ? nav('dex').then(() => setTimeout(() => openSpecies(sp.id), 200)) : showOnMap(s, 16);
+  if (!pos || (pos.acc > 100 && !s.manuel)) askPlace(s, suite); else suite();
 }
 async function save(r) {
   const p = pend;
@@ -1414,6 +1555,7 @@ if (TEST) {
   document.title = 'VivaDex (test)';
   window.__vd = {
     get SP() { return SP; }, get SI() { return SI; }, get pend() { return pend; }, get map() { return map; }, get layer() { return layer; },
+    get mapSI() { return mapSI; }, get groups() { return groups; }, marks, fitAll, openPin, startPlace,
     db, DB_NAME, LS, CONF, buildBackup, doExport, exportDue, checkSpace, planImport, applyImport, readAnswer, forUpload, BADGES, ready, load, all, put, del, both, refresh, xpTotal, levelOf, mysteries, spSightings, spId, findSp, coverOf,
     capture, autoResolve, openSpecies, openMystery, commit, mysteryPend, gemini, closeSheet, toast
   };

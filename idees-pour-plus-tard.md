@@ -9,7 +9,6 @@ Pas encore faites. À reprendre un autre jour.
 
 ## Côté map
 - **Brouillard d'exploration** : la map est couverte de brouillard qui se dissipe là où tu as fait des trouvailles.
-- **Filtrer la map** par catégorie (que les oiseaux, que les plantes…).
 - **Fond de carte vraiment dessiné** (style cartoon) : demande un compte et une clé gratuits chez un fournisseur de cartes.
 
 ## Pratique

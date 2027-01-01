@@ -244,6 +244,42 @@ test('capture : vibration, et sons désactivables', async () => {
   F.location.hash = 'profil'; await W(50); ok(q('#son').checked); tap('#son'); eq(V.LS.get('son', true), false);
 });
 
+/* ===== Étape 5 : carte du monde ===== */
+const somme = () => V.groups.list.reduce((t, g) => t + g.l.length, 0);
+async function bouge(p, z) { V.map.setView(p, z, { animate: false }); await W(60); }
+test('carte : 500 trouvailles, regroupées, rapides, et séparées de la vraie collection', async () => {
+  const vraies = (await indexedDB.databases()).some(d => d.name === 'vivadex') ? await new Promise(r => { const o = indexedDB.open('vivadex'); o.onsuccess = () => { const d = o.result; if (!d.objectStoreNames.contains('sightings')) { d.close(); return r(0); } const c = d.transaction('sightings').objectStore('sightings').count(); c.onsuccess = () => { d.close(); r(c.result); }; }; }) : null;
+  await neuf(); await fictive(50, 10, { ecart: 3 }); eq(V.SI.length, 500);
+  await bouge([48.85, 2.35], 5); eq(somme(), 500); ok(V.marks.size < 60, 'épingles affichées : ' + V.marks.size); ok(D.querySelectorAll('.group').length > 0);
+  let t = performance.now(); for (const z of [6, 8, 10, 13, 9, 5]) V.map.setView([48.85, 2.35], z, { animate: false }); t = performance.now() - t; window.__vitesse = Math.round(t / 6); ok(t / 6 < 120, 'lent : ' + t / 6 + ' ms par zoom');
+  const un = V.SI[0]; await bouge([un.lat, un.lng], 18); ok(V.groups.list.length > 400, 'dégroupées en zoomant'); ok(V.marks.size < 20);
+  await vider(); await V.load(); V.refresh(); eq([V.SI.length, V.marks.size, (await base()).si.length], [0, 0, 0], '500 fictives supprimées');
+  if (vraies !== null) await new Promise(r => { const o = indexedDB.open('vivadex'); o.onsuccess = () => { const d = o.result; if (!d.objectStoreNames.contains('sightings')) { d.close(); return r(); } const c = d.transaction('sightings').objectStore('sightings').count(); c.onsuccess = () => { d.close(); window.__vraies = [vraies, c.result]; r(); }; }; });
+  if (window.__vraies) eq(window.__vraies[0], window.__vraies[1], 'vraie collection');
+});
+test('carte : filtres par type, rareté et date', async () => {
+  await neuf(); await fictive(16, 2, { mystere: true, t0: Date.now() - 32 * 864e5, pas: 864e5 }); F.location.hash = 'carte'; await W(80);
+  const n = f => V.SI.filter(s => !s.pending && f(V.SP.find(x => x.id === s.speciesId), s)).length;
+  tap('#filter'); tap('[data-f="cat"][data-v="oiseau"]'); eq(V.mapSI.length, n(x => x.cat === 'oiseau')); ok(txt('#mapcount').includes('/33')); ok(q('#filter').classList.contains('actif'));
+  tap('[data-f="rar"][data-v="peu-commune"]'); eq(V.mapSI.length, n(x => x.cat === 'oiseau' && x.rarete === 'peu-commune')); tap('[data-f="cat"][data-v=""]'); tap('[data-f="rar"][data-v=""]');
+  tap('[data-f="jours"][data-v="7"]'); eq(V.mapSI.length, V.SI.filter(s => s.date > Date.now() - 7 * 864e5).length); ok(V.mapSI.length > 3 && V.mapSI.length < 10);
+  const j = new Date(Date.now() - 20 * 864e5).toLocaleDateString('sv'); q('#fdu').value = j; q('#fau').value = j; q('#fau').dispatchEvent(new F.Event('change')); q('#fdu') && eq(V.mapSI.length, 1, 'un seul jour');
+  tap('#fzero'); eq(V.mapSI.length, 33); ok(!q('#filter').classList.contains('actif'));
+});
+test('carte : toucher une épingle ouvre l\'aperçu, puis la fiche', async () => {
+  await neuf(); await fictive(1, 1); const s = V.SI[0]; await bouge([s.lat, s.lng], 16); tap('#map .leaflet-marker-icon'); ok(q('.tc.mini') && txt('.tc.mini').includes('Espèce 0')); tap('#full'); ok(q('.tc.shine'));
+});
+test('carte : groupe au même endroit, la liste s\'ouvre', async () => { await neuf(); await fictive(3, 2, { ecart: 1e-9 }); const s = V.SI[0]; await bouge([s.lat, s.lng], 17); eq(V.marks.size, 1); tap('#map .leaflet-marker-icon'); eq(D.querySelectorAll('.pil').length, 6); tap('.pil'); ok(q('.tc.mini')); });
+test('carte : GPS refusé, l\'épingle se place à la main', async () => {
+  await neuf(); GPS.pos = null; await trouver(); await attendFeuille('#pl'); tap('#pl'); await until(() => q('.placing'), 'mode placement'); await W(200); await bouge([45.5, 6.25], 16); tap('#pyes'); await until(() => !q('.placing'), 'placé');
+  const s = (await base()).si[0]; ok(Math.abs(s.lat - 45.5) < .001 && Math.abs(s.lng - 6.25) < .001, s.lat + ',' + s.lng); eq(s.manuel, true); eq(V.marks.size, 1);
+});
+test('carte : GPS imprécis, correction proposée ; GPS précis, rien', async () => {
+  await neuf(); GPS.pos = { latitude: 48, longitude: 2, accuracy: 900 }; await trouver(); await attendFeuille('#pl'); ok(txt('#sheetbody').includes('900 m')); tap('#pnon'); await until(() => q('.tc.shine'), 'fiche');
+  await neuf(); await trouver(); await until(() => q('.tc.shine'), 'fiche'); ok(!q('#pl'));
+});
+test('carte : « me recentrer »', async () => { await neuf(); await bouge([0, 0], 4); tap('#locate'); await until(() => Math.abs(V.map.getCenter().lat - 48.8566) < .01, 'recentrage'); GPS.pos = null; tap('#locate'); await until(() => toasts().includes('localisation est bloquée'), 'message refus'); });
+
 /* ----- lancement ----- */
 (async () => {
   const seul = new URLSearchParams(location.search).get('seul') || '', out = document.getElementById('out'), res = { ok: 0, ko: [] };
@@ -256,6 +292,6 @@ test('capture : vibration, et sons désactivables', async () => {
   }
   try { await vider(); F.location.replace('about:blank'); } catch {}
   await W(200); indexedDB.deleteDatabase('vivadex-test');
-  res.erreurs = err; res.fini = true; window.__resultat = res;
+  res.erreurs = err; res.msParZoom500 = window.__vitesse; res.vraies = window.__vraies; res.fini = true; window.__resultat = res;
   document.getElementById('sum').textContent = `${res.ok} réussis, ${res.ko.length} ratés`;
 })();
