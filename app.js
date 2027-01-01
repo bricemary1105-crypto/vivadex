@@ -10,7 +10,9 @@ const LS = {
   set(k, v) { try { localStorage.setItem(LS_PRE + k, JSON.stringify(v)); return true; } catch { return false; } }
 };
 const DEFAULT_MODEL = 'gemini-flash-latest';
-const CONF = { timeout: 45000, sur: 75 }; // délai max de l'IA (ms) ; sous ce % de confiance, c'est le joueur qui choisit
+// timeout : délai max de l'IA (ms). sur : sous ce % de confiance, c'est le joueur qui choisit.
+// carte + fete : durées des animations de capture, 3 secondes au plus à elles deux.
+const CONF = { timeout: 45000, sur: 75, carte: 1700, fete: 1300 };
 
 const CATS = [
   ['mammifere', 'Mammifères'], ['oiseau', 'Oiseaux'], ['reptile', 'Reptiles'], ['amphibien', 'Amphibiens'],
@@ -218,6 +220,7 @@ function sheet(html, close, own = []) {
   if (!sheetHist) { try { history.pushState({ vdSheet: 1 }, ''); sheetHist = true; } catch {} }
 }
 function closeSheet(fromPop) {
+  if (fxStop) fxStop();
   $('#sheet').classList.remove('on');
   $('#sheetbg').style.display = 'none';
   revokeOwn();
@@ -239,6 +242,55 @@ const nav = async h => { if (backWait) await backWait; location.hash = h; };
 $('#sheetbg').onclick = closeSheet;
 document.addEventListener('keydown', e => { if (e.key === 'Escape' && $('#sheet').classList.contains('on')) closeSheet(); });
 
+/* ---------- Animations, sons et vibrations ---------- */
+const calm = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
+const buzz = p => { try { navigator.vibrate && navigator.vibrate(p); } catch {} };
+let AC = null;
+const soundOn = () => LS.get('son', true);
+// Les navigateurs n'autorisent le son qu'après un premier appui.
+addEventListener('pointerdown', () => { if (!soundOn()) return; try { AC ||= new AudioContext(); if (AC.state === 'suspended') AC.resume(); } catch {} });
+function play(notes, pas = .09) {
+  if (!soundOn() || !AC || AC.state !== 'running') return;
+  notes.forEach((f, i) => {
+    const t = AC.currentTime + i * pas, o = AC.createOscillator(), g = AC.createGain();
+    o.type = 'triangle'; o.frequency.value = f;
+    g.gain.setValueAtTime(0, t); g.gain.linearRampToValueAtTime(.16, t + .01); g.gain.exponentialRampToValueAtTime(.001, t + .28);
+    o.connect(g).connect(AC.destination); o.start(t); o.stop(t + .3);
+  });
+}
+const TUNES = [[523, 659], [523, 659, 784], [523, 659, 784, 1047], [523, 659, 784, 1047, 1319, 1568]];
+// Affiche une animation par-dessus l'appli. Un appui n'importe où la passe.
+let fxStop = null;
+function fx(html, ms) {
+  if (fxStop) fxStop();
+  const box = $('#fx');
+  box.innerHTML = html; box.classList.add('on');
+  return new Promise(res => {
+    const end = () => { clearTimeout(tm); box.classList.remove('on'); box.innerHTML = ''; box.onclick = null; fxStop = null; res(); };
+    const tm = setTimeout(end, ms);
+    box.onclick = end; fxStop = end;
+  });
+}
+const sparks = n => `<div class="sparks">${Array.from({ length: n }, (_, i) => `<i style="--a:${Math.round(360 / n * i)}deg;--d:${110 + i * 37 % 90}px;--t:${i * 13 % 20 / 100}s"></i>`).join('')}</div>`;
+// La carte se retourne : effet selon la rareté, spécial si elle est dorée.
+async function reveal(r, img, gold) {
+  const o = RAR[r.rarete].o;
+  buzz(gold ? [40, 60, 40, 60, 120] : o >= 2 ? [30, 50, 80] : 35);
+  play(gold ? [784, 988, 1175, 1568, 1976, 2349] : TUNES[o]);
+  if (calm()) return;
+  await fx(`<div class="fxr r-${r.rarete} o${o}${gold ? ' gold' : ''}"><div class="rays"></div>${sparks(gold ? 28 : [6, 10, 16, 24][o])}
+    <div class="flip"><div class="flip-b">${catSvg('mammifere')}<b>VivaDex</b></div>
+    <div class="flip-f"><div><img src="${img}" alt=""><strong>${esc(r.nom)}</strong><span>${'★'.repeat(o + 1)}${'☆'.repeat(3 - o)}</span><em>${gold ? 'Carte dorée !' : RAR[r.rarete].n}</em></div></div></div>
+    <p class="skip">Touche pour passer</p></div>`, CONF.carte);
+}
+// Niveau, badge ou carte Bronze/Argent/Or gagné.
+function party(ev) {
+  if (!ev.length) return;
+  buzz([40, 40, 40]); play([659, 784, 988, 1319]);
+  if (calm()) return;
+  return fx(`<div class="fxp"><div class="rays"></div>${sparks(18)}<div class="wins">${ev.slice(0, 4).map((e, i) => `<div class="win ${e.cls || ''}" style="--i:${i}">${e.pic}<b>${esc(e.t)}</b><span>${esc(e.s)}</span></div>`).join('')}</div><p class="skip">Touche pour passer</p></div>`, CONF.fete);
+}
+
 /* ---------- Navigation ---------- */
 const VIEWS = ['carte', 'dex', 'profil'];
 function route() {
@@ -248,7 +300,7 @@ function route() {
   document.querySelectorAll('nav a[data-v]').forEach(a => a.classList.toggle('on', a.dataset.v === v));
   if (v === 'carte' && map) setTimeout(() => map.invalidateSize(), 50);
   if (v === 'dex') renderDex();
-  if (v === 'profil') { renderProfile(); $('#key').value = LS.get('key', ''); $('#model').value = LS.get('model', DEFAULT_MODEL); }
+  if (v === 'profil') { renderProfile(); $('#son').checked = soundOn(); $('#key').value = LS.get('key', ''); $('#model').value = LS.get('model', DEFAULT_MODEL); }
 }
 addEventListener('hashchange', route);
 
@@ -542,6 +594,7 @@ function renderProfile() {
   $('#catbars').innerHTML = CATS.map(([c, n]) => `<div class="catrow"><span>${n}</span><div class="bar"><i style="width:${catCount(c) / max * 100}%"></i></div><em>${catCount(c)}</em></div>`).join('');
   $('#badges').innerHTML = BADGES.map(g => `<div class="badge ${g.ok() ? '' : 'off'}">${badgeSvg(g.i)}<b>${g.n}</b>${g.d}</div>`).join('');
 }
+$('#son').onchange = e => { LS.set('son', e.target.checked); if (e.target.checked) play([659, 880]); };
 $('#savekey').onclick = () => {
   const ok = LS.set('key', $('#key').value.trim());
   LS.set('model', $('#model').value.trim() || DEFAULT_MODEL);
@@ -1067,7 +1120,7 @@ const refuse = p => { discard(p); closeSheet(); };
 async function identify(hint) {
   const p = pend;
   hint = typeof hint === 'string' ? hint : '';
-  sheet(`<img class="hero" src="${p.preview}" alt=""><div class="spin"></div><p style="text-align:center"><b>VivaDex analyse ta photo…</b></p>`, () => dropPend(p));
+  sheet(`<div class="scan"><img class="hero" src="${p.preview}" alt=""><i></i></div><div class="wait"><div class="flip-b mini">${catSvg('mammifere')}<b>?</b></div></div><p style="text-align:center"><b>VivaDex analyse ta photo…</b><br><span class="sub">Qui se cache derrière cette carte ?</span></p>`, () => dropPend(p));
   pend = p;
   let res;
   try { res = await askGemini(p, hint); }
@@ -1170,18 +1223,23 @@ function readAnswer(r) {
   return a;
 }
 
-function showResult(r) {
+async function showResult(r) {
   const p = pend;
   const known = findSp(r);
   const dg = cleanDanger(r.danger);
+  // Carte dorée : un seul tirage par photo, fait ici pour que l'animation dise vrai.
+  if (p.gold == null) p.gold = Math.random() < GOLD_CHANCE;
+  const gold = known ? !!known.doree : p.gold, gain = RAR[r.rarete].xp * (gold ? 2 : 1);
+  await reveal(known ? { nom: known.nom, rarete: RAR[known.rarete] ? known.rarete : 'commune' } : r, p.preview, gold);
+  if (pend !== p) return;
   sheet(`${noEat(r.categorie)}${dg ? dangerBox(dg) : ''}<img class="hero" src="${p.preview}" alt="">
     <div class="big">${known ? `Déjà dans ton VivaDex (vu ${spSightings(known.id).length} fois)` : 'Nouvelle espèce !'}</div>
-    <h2 class="dname" style="margin-top:4px">${esc(r.nom)}</h2>
+    <h2 class="dname" style="margin-top:4px">${esc(r.nom)}</h2>${gold && !known ? '<span class="goldtag big1">Carte dorée : XP doublés !</span>' : ''}
     <div class="sci">${esc(r.scientifique)}${r.race && r.race !== r.nom ? ' · ' + esc(r.race) : ''}</div>
     <div class="row" style="align-items:center"><span class="rb r-${esc(r.rarete)}">${esc(RAR[r.rarete].n)}</span>
       <span class="sub">${esc(CATN[r.categorie])} · sûr à ${Math.round(+r.confiance || 0)} %</span></div>
     ${r.description ? `<p>${esc(r.description)}</p>` : ''}
-    <div class="row"><button class="btn sun" id="ok">${known ? 'Ajouter cette observation (+10 XP)' : `Ajouter (+${RAR[r.rarete].xp} XP)`}</button></div>
+    <div class="row"><button class="btn sun" id="ok">${known ? 'Ajouter cette observation (+10 XP)' : `Ajouter (+${gain} XP)`}</button></div>
     <div class="row"><button class="btn alt" id="fix">Ce n'est pas ça</button><button class="btn alt" id="cx">${noLabel(p)}</button></div>`, () => dropPend(p));
   pend = p;
   $('#ok').onclick = () => save(r);
@@ -1231,7 +1289,7 @@ async function commit(r, p) {
       cat: CATN[r.categorie] ? r.categorie : 'invertebre', domestique: !!r.domestique, rarete: RAR[r.rarete] ? r.rarete : 'commune',
       taille: r.taille || '', poids: r.poids || '', longevite: r.longevite || '', origine: r.origine || '', habitat: r.habitat || '',
       alimentation: r.alimentation || '', uicn: r.uicn || '', description: r.description || '', anecdote: r.anecdote || '',
-      stats: cleanStats(r.stats), danger: cleanDanger(r.danger), doree: Math.random() < GOLD_CHANCE, firstSeen: p.date
+      stats: cleanStats(r.stats), danger: cleanDanger(r.danger), doree: p.gold ?? Math.random() < GOLD_CHANCE, firstSeen: p.date
     };
   }
   const neuf = !s;
@@ -1254,17 +1312,23 @@ async function commit(r, p) {
 function celebrate(info, navigate, prefix) {
   const { sp, isNew, pos, beforeL, beforeB, beforeLocal, count } = info;
   const xp = RAR[sp.rarete].xp * (sp.doree ? 2 : 1);
-  toast(prefix ? `${prefix}${sp.nom} !` : isNew ? `Nouvelle espèce : ${sp.nom} ! +${xp} XP` : `Observation ajoutée : ${sp.nom}. +10 XP`, isNew);
-  let d = 500;
-  const later = (msg, gold) => { setTimeout(() => toast(msg, gold), d); d += 700; };
+  const msgs = [], later = (msg, gold) => msgs.push([msg, gold]);
+  later(prefix ? `${prefix}${sp.nom} !` : isNew ? `Nouvelle espèce : ${sp.nom} ! +${xp} XP` : `Observation ajoutée : ${sp.nom}. +10 XP`, isNew);
   if (isNew && sp.doree) later(`CARTE DORÉE ! Une chance sur 20. XP doublés : +${xp} XP`, true);
   if (isNew && sp.danger) later(`${sp.danger.niveau === 'danger' ? 'Danger' : 'Attention'} : ${sp.danger.message}`);
-  if (!isNew) { const t = TIERS.find(x => x[0] === count); if (t) later(`Ta carte ${sp.nom} passe au niveau ${t[2]} !`, true); }
+  const ev = [], t = isNew ? null : TIERS.find(x => x[0] === count);
+  if (t) { later(`Ta carte ${sp.nom} passe au niveau ${t[2]} !`, true); ev.push({ cls: 'w-' + t[1], pic: `<div class="medalbig m-${t[1]}">★</div>`, t: `Carte ${t[2]}`, s: sp.nom }); }
   if (localFound().some(it => !beforeLocal.has(it.nom))) later('Une case de ta région est découverte !', true);
   if (navigate && !pos) later("Pas de position GPS : cette trouvaille n'apparaît pas sur la carte.");
   const L = levelOf(xpTotal());
-  if (L > beforeL) later(`Niveau ${L} ! Tu es maintenant ${TITLES[Math.min(L - 1, TITLES.length - 1)]}.`, true);
-  BADGES.filter(b => b.ok() && !beforeB.has(b.id)).forEach(b => later(`Badge débloqué : ${b.n}`, true));
+  const titre = TITLES[Math.min(L - 1, TITLES.length - 1)];
+  if (L > beforeL) { later(`Niveau ${L} ! Tu es maintenant ${titre}.`, true); ev.unshift({ pic: `<div class="medalbig lv">${L}</div>`, t: `Niveau ${L}`, s: titre }); }
+  BADGES.filter(b => b.ok() && !beforeB.has(b.id)).forEach(b => { later(`Badge débloqué : ${b.n}`, true); ev.push({ pic: `<div class="medalbig bd">${badgeSvg(b.i)}</div>`, t: b.n, s: 'Nouveau badge' }); });
+  // Jamais par-dessus une photo en cours d'analyse.
+  let show = null;
+  if (navigate || (!pend && !$('#sheet').classList.contains('on'))) { if (ev.length) show = party(ev); else if (navigate) { buzz(25); play([659, 880]); } }
+  // Les messages arrivent après l'animation, l'un après l'autre.
+  Promise.resolve(show).then(() => msgs.forEach(([m, g], i) => i ? setTimeout(() => toast(m, g), i * 700) : toast(m, g)));
   if (!navigate) return;
   if (isNew) nav('dex').then(() => setTimeout(() => openSpecies(sp.id), 200));
   else if (pos && map) nav('carte').then(() => setTimeout(() => map.setView([pos.lat, pos.lng], 16), 150));

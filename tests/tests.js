@@ -52,6 +52,7 @@ async function neuf() { // appli vide et réglages par défaut
   GPS.pos = { latitude: 48.8566, longitude: 2.3522, accuracy: 8 };
   V.LS.set('key', 'CLE-DE-TEST');
   F.Math.random = () => 0.5;
+  V.CONF.carte = V.CONF.fete = 20;
 }
 const reseau = on => Object.defineProperty(F.navigator, 'onLine', { get: () => on, configurable: true });
 async function image(w = 320, h = 240, c = '#a63') {
@@ -219,6 +220,28 @@ test('rappel : après 10 trouvailles, après 14 jours, et « plus tard »', asyn
 test('stockage : demande de protection et alerte presque plein', async () => {
   await neuf(); let demande = 0; const s = F.navigator.storage; Object.defineProperty(s, 'persisted', { value: async () => false }); Object.defineProperty(s, 'persist', { value: async () => { demande++; return true; } }); Object.defineProperty(s, 'estimate', { value: async () => ({ usage: 900e6, quota: 1000e6 }), configurable: true });
   await trouver(); await until(() => q('.notice.bad'), 'alerte'); eq(demande, 1); Object.defineProperty(s, 'estimate', { value: async () => ({ usage: 50e6, quota: 20e9 }), configurable: true }); await V.checkSpace(); ok(!q('.notice.bad'));
+});
+
+/* ===== Étape 4 : captures ===== */
+const fxOn = () => q('#fx').classList.contains('on');
+test('capture : la carte se retourne, puis le résultat, en 3 secondes au plus', async () => {
+  await neuf(); V.CONF.carte = 1700; V.CONF.fete = 1300; IA.rep = fiche({ rarete: 'rare' }); await photo(); await until(() => fxOn(), 'animation'); const t = performance.now(); ok(q('#fx .flip') && q('#fx .r-rare') && !q('#ok'));
+  await attendFeuille('#ok'); ok(!fxOn()); tap('#ok'); await until(() => fxOn(), 'fête'); ok(txt('#fx').includes('Niveau') && txt('#fx').includes('Première trouvaille')); await until(() => !fxOn(), 'fin'); const d = performance.now() - t; ok(d < 3600, 'durée ' + d); eq(V.CONF.carte + V.CONF.fete <= 3000, true);
+});
+test('capture : un appui passe l\'animation', async () => { await neuf(); V.CONF.carte = 60000; await photo(); await until(() => fxOn(), 'animation'); tap('#fx'); await attendFeuille('#ok'); ok(!fxOn()); });
+test('capture : fermer pendant l\'animation garde la photo', async () => { await neuf(); V.CONF.carte = 60000; await photo(); await until(() => fxOn(), 'animation'); V.closeSheet(); await until(() => V.mysteries().length === 1, 'mystère'); await W(100); ok(!q('#ok') && !fxOn()); });
+test('capture : carte dorée annoncée = carte dorée gagnée, XP doublés', async () => {
+  await neuf(); F.Math.random = () => 0.01; V.CONF.carte = 400; await photo(); await until(() => q('#fx .gold'), 'effet doré'); F.Math.random = () => 0.9; await attendFeuille('#ok'); ok(txt('#ok').includes('240')); tap('#ok'); await until(() => V.SP.length === 1, 'ajout'); eq([V.SP[0].doree, V.xpTotal()], [true, 240]);
+});
+test('capture : « réduire les animations » : aucune animation', async () => {
+  await neuf(); F.matchMedia = () => ({ matches: true }); V.CONF.carte = V.CONF.fete = 5000; await photo(); await attendFeuille('#ok'); ok(!fxOn()); tap('#ok'); await until(() => V.SP.length === 1, 'ajout'); await W(100); ok(!fxOn()); ok(toasts().includes('Nouvelle espèce'));
+});
+test('capture : passage Bronze à la 5e observation', async () => {
+  await neuf(); await fictive(1, 4, { nom: 'Renard' }); const s = V.SP[0]; IA.rep = fiche({ nom: s.nom, scientifique: '' }); V.CONF.fete = 800; await photo(); await attendFeuille('#ok'); tap('#ok'); await until(() => q('#fx .m-bronze'), 'bronze'); ok(txt('#fx').includes('Carte Bronze')); eq(V.SP.length, 1);
+});
+test('capture : vibration, et sons désactivables', async () => {
+  await neuf(); let v = 0; Object.defineProperty(F.navigator, 'vibrate', { value: () => { v++; return true; }, configurable: true }); await photo(); await attendFeuille('#ok'); ok(v > 0);
+  F.location.hash = 'profil'; await W(50); ok(q('#son').checked); tap('#son'); eq(V.LS.get('son', true), false);
 });
 
 /* ----- lancement ----- */
