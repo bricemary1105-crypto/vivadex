@@ -1,0 +1,287 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>VivaDex</title>
+<meta name="description" content="Prends en photo les animaux et les plantes que tu croises : VivaDex les reconnaît, les place sur ta carte et remplit ton dex.">
+<meta name="theme-color" content="#174a32">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon-192.png">
+<link rel="apple-touch-icon" href="icon-192.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Fredoka:wght@500;600&family=Lilita+One&family=Nunito:wght@400;600;800&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<style>
+/* VOICE: carnet de terrain qui devient un jeu de collection — joyeux, clair.
+   IDEA: un carnet de naturaliste + une carte de randonnée.
+   PICTURE: la carte plein écran avec les photos des trouvailles en pastilles.
+   COLOUR/TYPE: vert forêt, vert feuille, accent tournesol ; Fredoka + Nunito.
+   LAYOUT: appli plein écran, barre du bas avec gros bouton photo au centre. */
+:root{color-scheme:light dark;
+--bg:light-dark(#eef4ea,#0d1b14);--card:light-dark(#ffffff,#16291f);--ink:light-dark(#112319,#e6f0e8);--mute:light-dark(#5b6f62,#9db3a5);
+--line:light-dark(#d7e3d3,#26402f);--forest:#174a32;--leaf:light-dark(#2f8f55,#4fbf7a);--sun:#f2b134;
+--r-commune:#7d9284;--r-peu:#2f9e5b;--r-rare:#2b6fd6;--r-leg:#d9a400}
+*{box-sizing:border-box;min-width:0}
+html,body{height:100%}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 Nunito,system-ui,sans-serif;overflow:hidden;-webkit-tap-highlight-color:transparent}
+h1,h2,h3{font-family:Fredoka,Nunito,sans-serif;font-weight:600;line-height:1.1;margin:0}
+button,input,select{font:inherit;color:inherit}
+button{cursor:pointer}
+:focus-visible{outline:3px solid var(--sun);outline-offset:2px}
+.view{position:fixed;inset:0 0 calc(72px + env(safe-area-inset-bottom)) 0;overflow-y:auto;display:none;padding-top:env(safe-area-inset-top)}
+.view.on{display:block}
+#v-carte{overflow:hidden}
+#map{position:absolute;inset:0;background:#cfe3d0}
+.top{padding:18px 18px 8px;display:flex;align-items:end;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.top h1{font-size:32px}
+.sub{color:var(--mute);font-size:14px}
+.wrap{padding:0 16px 24px;max-width:900px;margin:0 auto}
+nav{position:fixed;left:0;right:0;bottom:0;height:calc(72px + env(safe-area-inset-bottom));padding-bottom:env(safe-area-inset-bottom);background:var(--forest);display:grid;grid-template-columns:1fr 1fr 96px 1fr 1fr;align-items:center;z-index:1000}
+nav a{color:#cfe6d6;text-decoration:none;font-size:12px;font-weight:800;display:flex;flex-direction:column;align-items:center;gap:3px;padding:8px 0;min-height:44px}
+nav a svg{width:24px;height:24px}
+nav a.on{color:var(--sun)}
+.fab{justify-self:center;width:72px;height:72px;border-radius:50%;border:5px solid var(--bg);background:var(--sun);color:#3b2a00;margin-top:-34px;display:grid;place-items:center;box-shadow:0 6px 18px #0005}
+.fab svg{width:32px;height:32px}
+.mapbtns{position:absolute;right:12px;top:calc(12px + env(safe-area-inset-top));z-index:500;display:flex;flex-direction:column;gap:8px}
+/* Map en style cartoon : couleurs vives, gros contours noirs, ombres franches. */
+.toon{filter:saturate(1.8) contrast(1.12) brightness(1.04)}
+.round{width:48px;height:48px;border-radius:50%;border:3px solid #1d1b16;background:#fff;color:#1d1b16;box-shadow:3px 3px 0 #1d1b16;display:grid;place-items:center}
+.round:active{transform:translate(2px,2px);box-shadow:1px 1px 0 #1d1b16}
+.round svg{width:22px;height:22px;stroke-width:2.6}
+.maptag{position:absolute;left:12px;top:calc(12px + env(safe-area-inset-top));z-index:500;background:#ffd23f;color:#1d1b16;border:3px solid #1d1b16;border-radius:16px;padding:5px 14px 6px;box-shadow:3px 3px 0 #1d1b16;transform:rotate(-2deg);font-weight:800}
+.maptag b{font-family:"Lilita One",Fredoka,sans-serif;font-weight:400;font-size:24px}
+.maptag .sub{color:#1d1b16;font-size:15px}
+.pin{position:relative;width:54px;height:54px;border-radius:50%;padding:3px;background:var(--rc,#fff);border:3px solid #1d1b16;box-shadow:3px 3px 0 #1d1b16;transform-origin:50% 120%;animation:pop .5s cubic-bezier(.3,1.7,.5,1) both}
+.pin img{width:100%;height:100%;object-fit:cover;display:block;border-radius:50%;border:2px solid #fff;background:#fff}
+.pin::after{content:"";position:absolute;left:50%;bottom:-15px;margin-left:-9px;border-left:9px solid transparent;border-right:9px solid transparent;border-top:13px solid #1d1b16}
+@keyframes pop{from{transform:scale(0)}}
+.leaflet-control-attribution{font-size:10px}
+.chips{display:flex;gap:8px;overflow-x:auto;padding:4px 0 10px;scrollbar-width:none}
+.chip{flex:none;border:1px solid var(--line);background:var(--card);border-radius:99px;padding:8px 14px;font-size:14px;font-weight:600;min-height:40px}
+.chip.on{background:var(--forest);color:#fff;border-color:var(--forest)}
+.search{width:100%;padding:12px 14px;border-radius:14px;border:1px solid var(--line);background:var(--card);font-size:16px;margin:4px 0 8px}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(150px,44vw),1fr));gap:12px}
+.card{background:var(--card);border-radius:18px;overflow:hidden;border:0;padding:0;text-align:left;box-shadow:0 1px 3px #0002;position:relative}
+.card img{width:100%;aspect-ratio:1;object-fit:cover;display:block;background:var(--line)}
+.card .t{padding:8px 10px 10px}
+.card .n{font-size:12px;color:var(--mute);font-weight:800}
+.card .nm{font-weight:800;line-height:1.2;display:block}
+.card .rc{position:absolute;top:8px;right:8px}
+.rb{display:inline-block;font-size:12px;font-weight:800;padding:3px 9px;border-radius:99px;color:#fff;background:var(--rc)}
+.r-commune{--rc:var(--r-commune)}.r-peu-commune{--rc:var(--r-peu)}.r-rare{--rc:var(--r-rare)}.r-legendaire{--rc:var(--r-leg)}
+.card.r-legendaire{box-shadow:0 0 0 3px var(--r-leg),0 0 16px var(--r-leg)}
+.r-legendaire.pin{box-shadow:3px 3px 0 #1d1b16,0 0 16px 5px var(--r-leg)}
+.empty{text-align:center;padding:48px 20px;color:var(--mute)}
+.empty h2{color:var(--ink);margin-bottom:8px}
+.panel{background:var(--card);border-radius:18px;padding:16px;margin-bottom:14px;box-shadow:0 1px 3px #0002}
+.panel h2{font-size:22px;margin-bottom:10px}
+.lvl{display:flex;gap:16px;align-items:center}
+.ring{width:84px;height:84px;flex:none;border-radius:50%;display:grid;place-items:center;background:conic-gradient(var(--sun) calc(var(--p)*1%),var(--line) 0)}
+.ring span{width:68px;height:68px;border-radius:50%;background:var(--card);display:grid;place-items:center;font-family:Fredoka;font-size:30px}
+.bar{height:10px;border-radius:99px;background:var(--line);overflow:hidden}
+.bar i{display:block;height:100%;background:var(--leaf);border-radius:99px}
+.stats{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin-top:14px;text-align:center}
+.stats b{display:block;font-family:Fredoka;font-size:26px}
+.stats span{font-size:13px;color:var(--mute)}
+.catrow{display:grid;grid-template-columns:9.5em minmax(0,1fr) 2em;gap:10px;align-items:center;font-size:14px;margin:6px 0}
+.catrow em{font-style:normal;text-align:right;font-weight:800}
+.badges{display:grid;grid-template-columns:repeat(auto-fill,minmax(130px,1fr));gap:10px}
+.badge{border-radius:14px;padding:12px;background:var(--bg);text-align:center;font-size:13px}
+.badge svg{width:40px;height:40px;display:block;margin:0 auto 6px}
+.badge b{display:block;font-size:14px}
+.badge.off{opacity:.45;filter:grayscale(1)}
+label.f{display:block;font-weight:800;font-size:14px;margin:12px 0 4px}
+input.i,select.i{width:100%;padding:12px;border-radius:12px;border:1px solid var(--line);background:var(--bg);font-size:16px}
+.btn{border:0;border-radius:14px;padding:12px 18px;font-weight:800;min-height:46px;background:var(--forest);color:#fff}
+.btn.alt{background:var(--line);color:var(--ink)}
+.btn.sun{background:var(--sun);color:#3b2a00}
+.btn.wide{width:100%}
+.row{display:flex;gap:10px;flex-wrap:wrap;margin-top:12px}
+.row .btn{flex:1 1 140px}
+ol.steps{padding-left:22px;margin:8px 0;font-size:15px}
+a{color:var(--leaf)}
+.note{font-size:13px;color:var(--mute)}
+#sheetbg{position:fixed;inset:0;background:#0007;z-index:2000;display:none}
+#sheet{position:fixed;left:0;right:0;bottom:0;max-height:92vh;overflow-y:auto;background:var(--card);border-radius:24px 24px 0 0;z-index:2001;transform:translateY(105%);transition:transform .28s ease;padding:10px 18px calc(22px + env(safe-area-inset-bottom));max-width:720px;margin:0 auto}
+#sheet.on{transform:none}
+#sheet .grab{width:44px;height:5px;border-radius:9px;background:var(--line);margin:0 auto 12px}
+.hero{width:100%;max-height:46vh;object-fit:cover;border-radius:18px;display:block;background:var(--line)}
+.dname{font-size:30px;margin-top:14px}
+.sci{font-style:italic;color:var(--mute)}
+.facts{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:8px;margin:14px 0}
+.fact{background:var(--bg);border-radius:12px;padding:10px 12px}
+.fact span{display:block;font-size:12px;color:var(--mute);font-weight:800}
+.fact.w{grid-column:1/-1}
+.sight{display:flex;gap:10px;align-items:center;padding:8px 0;border-top:1px solid var(--line)}
+.sight img{width:52px;height:52px;border-radius:10px;object-fit:cover}
+.star{flex:none;width:44px;height:44px;border:0;border-radius:50%;background:none;color:var(--mute);font-size:26px;line-height:1}
+.star.on{color:var(--sun)}
+.sight div{flex:1}
+.x{border:0;background:none;color:var(--mute);min-width:44px;min-height:44px;font-size:14px;text-decoration:underline}
+.spin{width:52px;height:52px;border:5px solid var(--line);border-top-color:var(--leaf);border-radius:50%;margin:18px auto;animation:sp 1s linear infinite}
+@keyframes sp{to{transform:rotate(360deg)}}
+.big{font-size:15px;font-weight:800;color:var(--leaf);margin-top:12px}
+#toasts{position:fixed;left:50%;top:calc(14px + env(safe-area-inset-top));transform:translateX(-50%);z-index:3000;display:flex;flex-direction:column;gap:8px;width:min(92vw,420px)}
+.toast{background:var(--forest);color:#fff;border-radius:16px;padding:12px 16px;font-weight:800;box-shadow:0 6px 18px #0005;animation:tin .3s ease}
+.toast.gold{background:var(--sun);color:#3b2a00}
+@keyframes tin{from{transform:translateY(-20px);opacity:0}}
+@media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+.hide{display:none!important}
+/* Carte à collectionner */
+.tc{position:relative;max-width:350px;margin:4px auto 0;border-radius:22px;padding:9px;background:linear-gradient(150deg,var(--rc),color-mix(in srgb,var(--rc) 50%,#000));box-shadow:0 12px 30px #0006;overflow:hidden}
+.tc-in{background:var(--card);border-radius:15px;padding:12px}
+.tc-head{display:flex;justify-content:space-between;align-items:center;gap:8px}
+.tc-name{font-family:Fredoka;font-weight:600;font-size:23px;line-height:1.1}
+.tc-stars{color:var(--rc);font-size:18px;letter-spacing:1px;white-space:nowrap}
+.tc-pic{position:relative;margin:9px 0 6px;border-radius:11px;overflow:hidden;border:3px solid var(--rc);aspect-ratio:4/3;background:var(--line)}
+.tc-pic img{width:100%;height:100%;object-fit:cover;display:block}
+.tc-type,.tc-num{position:absolute;bottom:7px;font-size:12px;font-weight:800;padding:3px 9px;border-radius:99px;background:#000a;color:#fff}
+.tc-type{left:7px}.tc-num{right:7px}
+.tc-sci{font-style:italic;color:var(--mute);font-size:14px;text-align:center;margin-bottom:8px}
+.tc-stat{display:grid;grid-template-columns:6.6em minmax(0,1fr) 2.2em;gap:8px;align-items:center;font-size:14px;font-weight:800;margin:5px 0}
+.tc-stat b{text-align:right;font-family:Fredoka;font-weight:600;font-size:16px}
+.tc-bar{height:9px;border-radius:99px;background:var(--line);overflow:hidden}
+.tc-bar i{display:block;height:100%;border-radius:99px;background:var(--rc)}
+.tc-empty{text-align:center;font-size:14px;color:var(--mute);padding:8px 0}
+.tc-foot{display:grid;grid-template-columns:repeat(auto-fit,minmax(0,1fr));gap:6px;margin-top:10px;text-align:center;font-size:13px;font-weight:600}
+.tc-foot div{background:var(--bg);border-radius:9px;padding:6px 4px;line-height:1.25}
+.tc-foot span{display:block;font-size:11px;color:var(--mute);font-weight:800}
+.tc-date{display:flex;justify-content:space-between;gap:8px;margin-top:9px;font-size:12px;color:var(--mute)}
+.tc-date b{color:var(--ink)}
+.tc.shine::after{content:"";position:absolute;inset:0;pointer-events:none;background:linear-gradient(115deg,transparent 35%,#ffffff55 47%,transparent 60%);background-size:260% 100%;animation:shine 3.6s linear infinite}
+@keyframes shine{from{background-position:130% 0}to{background-position:-130% 0}}
+/* Niveaux de carte */
+.medal{display:inline-block;font-size:11px;font-weight:800;padding:2px 8px;border-radius:99px;color:#2a1a00;border:2px solid #0003}
+.m-bronze{background:linear-gradient(135deg,#f0b27a,#a0522d)}
+.m-argent{background:linear-gradient(135deg,#ffffff,#9aa5b1)}
+.m-or{background:linear-gradient(135deg,#fff3a0,#e0a800)}
+.tc.tier-bronze .tc-in{box-shadow:inset 0 0 0 3px #c47a3a}
+.tc.tier-argent .tc-in{box-shadow:inset 0 0 0 3px #aab4bf,inset 0 0 14px #cfd6dd}
+.tc.tier-or .tc-in{box-shadow:inset 0 0 0 3px #e8b923,inset 0 0 18px #f5d76e}
+.tc-medal{position:absolute;top:8px;right:8px;box-shadow:0 2px 6px #0005}
+/* Carte dorée */
+.tc.doree{background:linear-gradient(120deg,#fff1a8,#f5c542,#ffe58a,#d99a00,#fff1a8);background-size:300% 300%;animation:gold 6s ease infinite;box-shadow:0 0 0 2px #fff6,0 12px 34px #d9a40088}
+@keyframes gold{50%{background-position:100% 50%}}
+.tc.doree .tc-name{background:linear-gradient(90deg,#b07800,#e0a800,#8a5d00);-webkit-background-clip:text;background-clip:text;color:transparent}
+.tc-gold{position:absolute;top:8px;left:8px;font-size:12px;font-weight:800;padding:3px 10px;border-radius:99px;background:linear-gradient(135deg,#fff3a0,#e0a800);color:#3b2a00;box-shadow:0 2px 6px #0005}
+.card.doree{box-shadow:0 0 0 3px #e8b923,0 0 18px #f5c542}
+.tags{position:absolute;top:8px;left:8px;display:flex;flex-direction:column;align-items:flex-start;gap:4px}
+.goldtag{font-size:11px;font-weight:800;padding:2px 8px;border-radius:99px;background:linear-gradient(135deg,#fff3a0,#e0a800);color:#3b2a00}
+.pin.doree{background:linear-gradient(135deg,#fff3a0,#e0a800)}
+/* Alerte danger */
+.danger{display:flex;gap:10px;align-items:flex-start;border-radius:14px;padding:12px 14px;margin:12px 0;font-size:15px;line-height:1.35}
+.danger svg{width:28px;height:28px;flex:none}
+.d-danger{background:#b3261e;color:#fff}
+.d-attention{background:#f59e0b;color:#2a1a00}
+.tc-warn,.warn-dot{display:grid;place-items:center;border-radius:50%;box-shadow:0 2px 6px #0005}
+.tc-warn{position:absolute;top:44px;left:8px;width:34px;height:34px}
+.warn-dot{width:26px;height:26px}
+.tc-warn svg{width:20px;height:20px}.warn-dot svg{width:16px;height:16px}
+.w-danger{background:#b3261e;color:#fff}.w-attention{background:#f59e0b;color:#2a1a00}
+.tc:not(.doree) .tc-warn{top:8px}
+/* Mystères */
+.mysbox{background:var(--card);border-radius:18px;padding:12px 14px;margin:4px 0 12px;border:2px dashed var(--leaf)}
+.mys-top{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}
+.mys-list{display:flex;gap:8px;overflow-x:auto;padding-top:10px}
+.mys-th{position:relative;flex:none;width:64px;height:64px;border:0;padding:0;border-radius:12px;overflow:hidden;background:var(--line)}
+.mys-th img{width:100%;height:100%;object-fit:cover;filter:grayscale(.6) brightness(.8)}
+.mys-th b,.pin.mys b{position:absolute;inset:0;display:grid;place-items:center;color:#fff;font-family:Fredoka;font-size:28px;text-shadow:0 2px 4px #000}
+.pin.mys{background:#8b8f94}
+.pin.mys img{filter:grayscale(.7) brightness(.75)}
+/* Cases à découvrir */
+.localbox{background:var(--card);border-radius:18px;padding:12px 14px;margin:4px 0 10px}
+.localbox .bar{margin:8px 0 2px}
+.localbox .x{padding:0;min-height:40px}
+.card.ghost{background:transparent;border:2px dashed var(--line);box-shadow:none}
+.gpic,.todo-hero{position:relative;aspect-ratio:1;display:grid;place-items:center;background:var(--line);color:var(--mute)}
+.gpic svg{width:52%;height:52%;opacity:.55}
+.gpic b,.todo-hero b{position:absolute;right:10px;top:6px;font-family:Fredoka;font-size:24px;color:var(--mute)}
+.card.ghost .nm{color:var(--mute)}
+.todo-hero{border-radius:18px;max-height:30vh;aspect-ratio:auto;height:200px}
+.todo-hero svg{width:120px;height:120px;opacity:.6}
+</style>
+</head>
+<body>
+
+<section class="view on" id="v-carte">
+  <div id="map" aria-label="Carte de tes trouvailles"></div>
+  <div class="maptag"><b id="mapcount">0</b> <span class="sub">trouvailles</span></div>
+  <div class="mapbtns">
+    <button class="round" id="locate" aria-label="Me localiser"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="4"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/></svg></button>
+    <button class="round" id="fitall" aria-label="Voir toutes mes trouvailles"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg></button>
+  </div>
+</section>
+
+<section class="view" id="v-dex">
+  <div class="top"><div><h1>Mon VivaDex</h1><div class="sub" id="dexsub"></div></div>
+    <select class="i" id="sort" style="width:auto" aria-label="Trier">
+      <option value="num">N° de découverte</option><option value="nom">Nom</option><option value="rar">Rareté</option><option value="vu">Le plus vu</option>
+    </select></div>
+  <div class="wrap">
+    <div id="mysbox"></div>
+    <div id="localbox"></div>
+    <input class="search" id="q" type="search" placeholder="Chercher (ex : renard, chêne…)" aria-label="Chercher">
+    <div class="chips" id="cats"></div>
+    <div class="grid" id="dexgrid"></div>
+  </div>
+</section>
+
+<section class="view" id="v-profil">
+  <div class="top"><h1>Profil</h1></div>
+  <div class="wrap">
+    <div class="panel">
+      <div class="lvl"><div class="ring" id="ring"><span id="lvlnum">1</span></div>
+        <div style="flex:1"><h2 id="title" style="margin-bottom:4px">Promeneur</h2>
+          <div class="bar"><i id="xpbar"></i></div><div class="sub" id="xptxt"></div></div></div>
+      <div class="stats"><div><b id="st-sp">0</b><span>espèces</span></div><div><b id="st-ob">0</b><span>observations</span></div><div><b id="st-ca">0</b><span>catégories</span></div></div>
+    </div>
+    <div class="panel"><h2>Par catégorie</h2><div id="catbars"></div></div>
+    <div class="panel"><h2>Badges</h2><div class="badges" id="badges"></div></div>
+    <div class="panel" id="keypanel"><h2>Reconnaissance automatique</h2>
+      <p class="note" style="margin-top:0">VivaDex utilise l'IA Gemini de Google pour deviner l'animal ou la plante. Il faut une clé gratuite (une seule fois) :</p>
+      <ol class="steps">
+        <li>Ouvre <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">aistudio.google.com/apikey</a> et connecte-toi avec ton compte Google.</li>
+        <li>Appuie sur « Create API key » (Créer une clé).</li>
+        <li>Copie la clé (elle commence par « AIza… ») et colle-la ici.</li>
+      </ol>
+      <label class="f" for="key">Ta clé Gemini</label>
+      <input class="i" id="key" type="password" autocomplete="off" placeholder="AIza…">
+      <label class="f" for="model">Modèle (laisse par défaut)</label>
+      <input class="i" id="model" type="text" autocomplete="off">
+      <div class="row"><button class="btn" id="savekey">Enregistrer</button><button class="btn alt" id="testkey">Tester la clé</button></div>
+      <p class="note">La clé reste uniquement sur ce téléphone. Ne la partage pas.</p>
+    </div>
+    <div class="panel"><h2>Sauvegarde</h2>
+      <p class="note" style="margin-top:0">Tes trouvailles sont gardées dans ce téléphone. Fais une sauvegarde de temps en temps (ou avant de changer de téléphone).</p>
+      <div class="row"><button class="btn alt" id="export">Exporter</button><button class="btn alt" id="importbtn">Importer</button></div>
+      <input type="file" id="importfile" accept="application/json,.json" class="hide">
+    </div>
+    <div class="panel hide" id="installpanel"><h2>Installer l'appli</h2>
+      <p class="note" style="margin-top:0">Ajoute VivaDex sur ton écran d'accueil pour l'ouvrir comme une vraie appli.</p>
+      <button class="btn sun wide" id="installbtn">Installer VivaDex</button></div>
+    <p class="note" style="text-align:center">Sur iPhone : bouton Partager de Safari → « Sur l'écran d'accueil ».</p>
+  </div>
+</section>
+
+<nav>
+  <a href="#carte" data-v="carte" class="on"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 4 3 6v14l6-2 6 2 6-2V4l-6 2-6-2zM9 4v14M15 6v14"/></svg>Carte</a>
+  <a href="#dex" data-v="dex"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="4" y="3" width="16" height="18" rx="2"/><path d="M8 7h8M8 11h8M8 15h5"/></svg>VivaDex</a>
+  <button class="fab" id="shoot" aria-label="Prendre une photo"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M4 8h3l2-3h6l2 3h3v11H4z"/><circle cx="12" cy="13" r="3.5"/></svg></button>
+  <a href="#profil" data-v="profil"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="8" r="4"/><path d="M4 21c1-4 4-6 8-6s7 2 8 6"/></svg>Profil</a>
+  <a href="#" id="gallery" aria-label="Ajouter depuis la galerie"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="10" r="2"/><path d="m21 17-5-5-9 8"/></svg>Galerie</a>
+</nav>
+<input type="file" id="cam" accept="image/*" capture="environment" class="hide">
+<input type="file" id="gal" accept="image/*" class="hide">
+
+<div id="sheetbg"></div>
+<div id="sheet" role="dialog" aria-modal="true"><div class="grab"></div><div id="sheetbody"></div></div>
+<div id="toasts" aria-live="polite"></div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,946 @@
+'use strict';
+{
+const $ = (s, r = document) => r.querySelector(s);
+const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const LS = {
+  get(k, d) { try { const v = localStorage.getItem('vd_' + k); return v == null ? d : JSON.parse(v); } catch { return d; } },
+  set(k, v) { try { localStorage.setItem('vd_' + k, JSON.stringify(v)); } catch {} }
+};
+const DEFAULT_MODEL = 'gemini-flash-latest';
+
+const CATS = [
+  ['mammifere', 'Mammifères'], ['oiseau', 'Oiseaux'], ['reptile', 'Reptiles'], ['amphibien', 'Amphibiens'],
+  ['poisson', 'Poissons'], ['insecte', 'Insectes'], ['arachnide', 'Araignées & co'], ['invertebre', 'Autres invertébrés'],
+  ['plante', 'Plantes'], ['champignon', 'Champignons']
+];
+const CATN = Object.fromEntries(CATS);
+const RAR = {
+  'commune': { n: 'Commune', xp: 50, o: 0 },
+  'peu-commune': { n: 'Peu commune', xp: 120, o: 1 },
+  'rare': { n: 'Rare', xp: 300, o: 2 },
+  'legendaire': { n: 'Légendaire', xp: 800, o: 3 }
+};
+const INFO_FIELDS = `"taille": "taille moyenne adulte", "poids": "poids moyen adulte (chaîne vide si pas pertinent)", "longevite": "espérance de vie",
+"origine": "région d'origine et répartition", "habitat": "habitat", "alimentation": "régime alimentaire (ou mode de nutrition)",
+"uicn": "statut UICN en français (ou « Non évalué », ou « Domestique »)", "description": "2 phrases de description", "anecdote": "un fait surprenant, 1 à 2 phrases",
+"stats": [exactement 5 objets {"nom": "...", "valeur": entier de 0 à 100}. Pour un animal : Force, Vitesse, Intelligence, Défense, Discrétion, notées en comparaison avec l'ensemble des animaux (ex : Crocodile du Nil Force 92, Coccinelle Force 3 mais Défense 45). Pour une plante ou un champignon : Taille, Résistance, Longévité, Toxicité, Croissance, notées en comparaison avec l'ensemble des plantes et champignons. Sois réaliste et cohérent.],
+"danger": {"niveau": "exactement une valeur parmi : aucun, attention, danger", "message": "si attention ou danger : conseil très court pour un enfant ou un promeneur (ex : « Venimeux : ne t'approche pas », « Toxique : ne le touche pas et ne le mange surtout pas », « Peut mordre »). Chaîne vide si aucun."}`;
+const cleanDanger = d => d && (d.niveau === 'attention' || d.niveau === 'danger') && d.message ? { niveau: d.niveau, message: String(d.message).slice(0, 220) } : null;
+// Niveaux de carte selon le nombre d'observations.
+const TIERS = [[25, 'or', 'Or'], [10, 'argent', 'Argent'], [5, 'bronze', 'Bronze']];
+const tierOf = n => TIERS.find(t => n >= t[0]) || null;
+const nextTier = n => [...TIERS].reverse().find(t => n < t[0]) || null;
+const GOLD_CHANCE = 1 / 20;
+const cleanStats = a => Array.isArray(a) ? a.slice(0, 6).map(x => ({ nom: String(x && x.nom || '').slice(0, 18), valeur: Math.max(0, Math.min(100, Math.round(+(x && x.valeur) || 0))) })).filter(x => x.nom) : [];
+const TITLES = ['Promeneur', 'Curieux', 'Explorateur', 'Pisteur', 'Observateur', 'Naturaliste', 'Ranger', 'Biologiste', 'Grand naturaliste', 'Légende de la nature'];
+
+/* ---------- Stockage (IndexedDB) ---------- */
+let dbp;
+const db = () => dbp ??= new Promise((res, rej) => {
+  const r = indexedDB.open('vivadex', 1);
+  r.onupgradeneeded = () => {
+    const d = r.result;
+    d.createObjectStore('species', { keyPath: 'id' });
+    d.createObjectStore('sightings', { keyPath: 'id', autoIncrement: true });
+  };
+  r.onsuccess = () => { r.result.onversionchange = () => { r.result.close(); dbp = null; }; res(r.result); };
+  r.onerror = () => rej(r.error);
+});
+async function st(name, mode, fn) {
+  const d = await db();
+  return new Promise((res, rej) => {
+    const t = d.transaction(name, mode);
+    const req = fn(t.objectStore(name));
+    t.oncomplete = () => res(req ? req.result : undefined);
+    t.onerror = () => rej(t.error);
+  });
+}
+const all = n => st(n, 'readonly', s => s.getAll());
+const put = (n, v) => st(n, 'readwrite', s => s.put(v));
+const del = (n, k) => st(n, 'readwrite', s => s.delete(k));
+
+let SP = [], SI = [];
+const urls = new Map();
+const thumbUrl = s => {
+  if (!s || !s.thumb) return '';
+  if (!urls.has(s.id)) urls.set(s.id, URL.createObjectURL(s.thumb));
+  return urls.get(s.id);
+};
+// Index des observations par espèce, recalculé seulement quand les données changent (touch()).
+let IDX = null, FKEYS = null;
+const touch = () => { IDX = null; FKEYS = null; };
+const index = () => {
+  if (!IDX) {
+    IDX = new Map();
+    for (const s of SI) { if (s.pending) continue; let a = IDX.get(s.speciesId); if (!a) IDX.set(s.speciesId, a = []); a.push(s); }
+    for (const a of IDX.values()) a.sort((x, y) => y.date - x.date);
+  }
+  return IDX;
+};
+const spSightings = id => index().get(id) || [];
+// Photo de la carte : la préférée choisie avec l'étoile, sinon la plus récente.
+const coverOf = id => { const l = spSightings(id), s = SP.find(x => x.id === id); return (s && l.find(x => x.id === s.cover)) || l[0]; };
+const spThumb = id => thumbUrl(coverOf(id));
+
+async function load() {
+  try { [SP, SI] = await Promise.all([all('species'), all('sightings')]); }
+  catch (e) { toast("Impossible d'ouvrir le stockage du téléphone."); SP = []; SI = []; }
+  for (const u of urls.values()) URL.revokeObjectURL(u);
+  urls.clear();
+  touch();
+}
+
+/* ---------- Points, niveaux, badges ---------- */
+const realSI = () => SI.filter(s => !s.pending);
+const mysteries = () => SI.filter(s => s.pending).sort((a, b) => b.date - a.date);
+// XP : la rareté de chaque espèce (doublée pour une carte dorée) + 10 par observation en plus.
+function xpTotal() {
+  return SP.reduce((t, s) => t + (RAR[s.rarete] || RAR.commune).xp * (s.doree ? 2 : 1), 0) + 10 * Math.max(0, realSI().length - SP.length);
+}
+const needFor = L => 50 * L * (L - 1);
+function levelOf(xp) { let L = 1; while (needFor(L + 1) <= xp) L++; return L; }
+const catCount = c => SP.filter(s => s.cat === c).length;
+const dist = (a, b) => {
+  const R = 6371, r = Math.PI / 180, dLa = (b.lat - a.lat) * r, dLo = (b.lng - a.lng) * r;
+  const h = Math.sin(dLa / 2) ** 2 + Math.cos(a.lat * r) * Math.cos(b.lat * r) * Math.sin(dLo / 2) ** 2;
+  return 2 * R * Math.asin(Math.sqrt(h));
+};
+// Deux trouvailles à plus de 100 km l'une de l'autre ? (rapide même avec beaucoup de points)
+function farApart() {
+  const p = SI.filter(s => s.lat != null);
+  if (p.length < 2) return false;
+  if (p.length <= 300) { for (let i = 0; i < p.length; i++) for (let j = i + 1; j < p.length; j++) if (dist(p[i], p[j]) > 100) return true; return false; }
+  let far = p[0], best = 0;
+  for (const x of p) { const d = dist(p[0], x); if (d > 100) return true; if (d > best) { best = d; far = x; } }
+  return p.some(x => dist(far, x) > 100);
+}
+const ICON = {
+  leaf: '<path d="M6 30C6 14 16 6 32 6c0 16-8 26-24 26M6 30 22 14" />',
+  star: '<path d="m18 4 4 9 10 1-7 7 2 10-9-5-9 5 2-10-7-7 10-1z"/>',
+  bird: '<path d="M4 20c6 0 8-10 16-10 5 0 8 3 12 3-3 2-5 3-6 6-2 7-8 11-16 11 2-3 3-5 3-7-3 0-6-1-9-3z"/>',
+  bug: '<ellipse cx="18" cy="20" rx="8" ry="11"/><path d="M18 9v22M10 14l-5-4M26 14l5-4M10 22H4M26 22h6M11 28l-5 4M25 28l5 4"/>',
+  moon: '<path d="M26 24A12 12 0 0 1 14 6a12 12 0 1 0 12 18z"/>',
+  globe: '<circle cx="18" cy="18" r="13"/><path d="M5 18h26M18 5c5 5 5 21 0 26M18 5c-5 5-5 21 0 26"/>',
+  heart: '<path d="M18 31S4 22 4 13a7 7 0 0 1 14-2 7 7 0 0 1 14 2c0 9-14 18-14 18z"/>',
+  paw: '<circle cx="11" cy="12" r="3"/><circle cx="18" cy="9" r="3"/><circle cx="25" cy="12" r="3"/><path d="M10 26c0-6 4-10 8-10s8 4 8 10c0 4-5 3-8 3s-8 1-8-3z"/>',
+  fish: '<path d="M4 18c6-8 16-10 24 0-8 10-18 8-24 0zM28 18l5-5v10z"/>',
+  web: '<path d="M18 4v28M4 18h28M8 8l20 20M28 8 8 28"/><circle cx="18" cy="18" r="6"/><circle cx="18" cy="18" r="11"/>',
+  crown: '<path d="M5 26 3 10l9 7 6-11 6 11 9-7-2 16z"/>',
+  grid: '<rect x="5" y="5" width="11" height="11" rx="2"/><rect x="20" y="5" width="11" height="11" rx="2"/><rect x="5" y="20" width="11" height="11" rx="2"/><rect x="20" y="20" width="11" height="11" rx="2"/>',
+  mush: '<path d="M4 19a14 11 0 0 1 28 0z"/><path d="M13 19v9a5 4 0 0 0 10 0v-9"/><circle cx="13" cy="12" r="1.5"/><circle cx="22" cy="10" r="1.5"/>',
+  lizard: '<path d="M6 24c4-6 10-8 16-6s8-2 10-6M14 20l-3-6M22 18l4 5M10 25l-4 4M26 12l3-4"/><circle cx="31" cy="11" r="2"/>'
+};
+const CAT_ICON = { mammifere: 'paw', oiseau: 'bird', reptile: 'lizard', amphibien: 'lizard', poisson: 'fish', insecte: 'bug', arachnide: 'web', invertebre: 'bug', plante: 'leaf', champignon: 'mush' };
+const catSvg = (c, cls = '') => `<svg class="${cls}" viewBox="0 0 36 36" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round">${ICON[CAT_ICON[c] || 'leaf']}</svg>`;
+const WARN_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linejoin="round"><path d="M12 3 2 21h20z"/><path d="M12 10v5M12 18v.5"/></svg>';
+const BADGES = [
+  { id: 'b1', n: 'Première trouvaille', d: '1 espèce', i: 'leaf', ok: () => SP.length >= 1 },
+  { id: 'b10', n: 'Collectionneur', d: '10 espèces', i: 'star', ok: () => SP.length >= 10 },
+  { id: 'b50', n: 'Expert', d: '50 espèces', i: 'star', ok: () => SP.length >= 50 },
+  { id: 'b100', n: 'Encyclopédie', d: '100 espèces', i: 'crown', ok: () => SP.length >= 100 },
+  { id: 'ois', n: 'Ornithologue', d: '10 oiseaux', i: 'bird', ok: () => catCount('oiseau') >= 10 },
+  { id: 'ins', n: 'Entomologiste', d: '10 insectes', i: 'bug', ok: () => catCount('insecte') >= 10 },
+  { id: 'pla', n: 'Botaniste', d: '10 plantes', i: 'leaf', ok: () => catCount('plante') >= 10 },
+  { id: 'rep', n: 'Herpétologue', d: '3 reptiles ou amphibiens', i: 'paw', ok: () => catCount('reptile') + catCount('amphibien') >= 3 },
+  { id: 'poi', n: 'Aquanaute', d: '5 poissons', i: 'fish', ok: () => catCount('poisson') >= 5 },
+  { id: 'ara', n: 'Ami des araignées', d: '3 araignées & co', i: 'web', ok: () => catCount('arachnide') >= 3 },
+  { id: 'dom', n: 'Copain des bêtes', d: '5 races domestiques', i: 'paw', ok: () => SP.filter(s => s.domestique).length >= 5 },
+  { id: 'rar', n: 'Œil de lynx', d: '1 espèce rare', i: 'star', ok: () => SP.some(s => s.rarete === 'rare' || s.rarete === 'legendaire') },
+  { id: 'leg', n: 'Légendaire !', d: '1 espèce légendaire', i: 'crown', ok: () => SP.some(s => s.rarete === 'legendaire') },
+  { id: 'nuit', n: 'Noctambule', d: 'Une trouvaille entre 22 h et 5 h', i: 'moon', ok: () => SI.some(s => { const h = new Date(s.date).getHours(); return h >= 22 || h < 5; }) },
+  { id: 'voy', n: 'Voyageur', d: 'Trouvailles à plus de 100 km', i: 'globe', ok: farApart },
+  { id: 'fid', n: 'Fidèle', d: 'Même espèce vue 10 fois', i: 'heart', ok: () => SP.some(s => spSightings(s.id).length >= 10) },
+  { id: 'cat', n: 'Touche-à-tout', d: '6 catégories', i: 'grid', ok: () => new Set(SP.map(s => s.cat)).size >= 6 },
+  { id: 'gold', n: 'Chanceux', d: '1 carte dorée', i: 'star', ok: () => SP.some(s => s.doree) },
+  { id: 'bronze', n: 'Habitué', d: '1 carte Bronze', i: 'heart', ok: () => SP.some(s => spSightings(s.id).length >= 5) },
+  { id: 'orcard', n: 'Carte en or', d: '1 carte Or (25 observations)', i: 'crown', ok: () => SP.some(s => spSightings(s.id).length >= 25) },
+  { id: 'reg', n: 'Expert du coin', d: '10 espèces de ta région', i: 'globe', ok: () => localFound().length >= 10 }
+];
+const badgeSvg = i => `<svg viewBox="0 0 36 36" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round" style="color:var(--leaf)">${ICON[i]}</svg>`;
+
+/* ---------- Toasts & feuille ---------- */
+function toast(msg, gold) {
+  const t = document.createElement('div');
+  t.className = 'toast' + (gold ? ' gold' : '');
+  t.textContent = msg;
+  const box = $('#toasts');
+  while (box.children.length >= 4) box.firstChild.remove();
+  box.append(t);
+  setTimeout(() => t.remove(), 3800);
+}
+/* Feuille du bas. "own" = images temporaires à libérer quand la feuille change ou se ferme.
+   Le bouton retour d'Android ferme la feuille au lieu de quitter l'appli. */
+let onClose = null, sheetOwn = [], sheetHist = false, backWait = null;
+const revokeOwn = () => { sheetOwn.forEach(u => URL.revokeObjectURL(u)); sheetOwn = []; };
+function sheet(html, close, own = []) {
+  revokeOwn();
+  sheetOwn = own;
+  $('#sheetbody').onclick = null;
+  $('#sheetbody').innerHTML = html;
+  $('#sheet').scrollTop = 0;
+  $('#sheetbg').style.display = 'block';
+  requestAnimationFrame(() => { if ($('#sheetbg').style.display === 'block') $('#sheet').classList.add('on'); });
+  onClose = close || null;
+  if (!sheetHist) { try { history.pushState({ vdSheet: 1 }, ''); sheetHist = true; } catch {} }
+}
+function closeSheet(fromPop) {
+  $('#sheet').classList.remove('on');
+  $('#sheetbg').style.display = 'none';
+  revokeOwn();
+  const f = onClose; onClose = null; if (f) f();
+  if (sheetHist && fromPop !== true) {
+    sheetHist = false;
+    backWait = new Promise(r => {
+      let tm;
+      const done = () => { removeEventListener('popstate', done); clearTimeout(tm); backWait = null; r(); };
+      addEventListener('popstate', done);
+      tm = setTimeout(done, 400);
+    });
+    history.back();
+  }
+}
+addEventListener('popstate', () => { if (sheetHist) { sheetHist = false; closeSheet(true); } });
+// Change d'écran une fois la feuille bien fermée (sinon le retour arrière annulerait le changement).
+const nav = async h => { if (backWait) await backWait; location.hash = h; };
+$('#sheetbg').onclick = closeSheet;
+document.addEventListener('keydown', e => { if (e.key === 'Escape' && $('#sheet').classList.contains('on')) closeSheet(); });
+
+/* ---------- Navigation ---------- */
+const VIEWS = ['carte', 'dex', 'profil'];
+function route() {
+  const v = VIEWS.includes(location.hash.slice(1)) ? location.hash.slice(1) : 'carte';
+  if ($('#sheet').classList.contains('on') && !pend) { sheetHist = false; closeSheet(true); }
+  for (const x of VIEWS) $('#v-' + x).classList.toggle('on', x === v);
+  document.querySelectorAll('nav a[data-v]').forEach(a => a.classList.toggle('on', a.dataset.v === v));
+  if (v === 'carte' && map) setTimeout(() => map.invalidateSize(), 50);
+  if (v === 'dex') renderDex();
+  if (v === 'profil') { renderProfile(); $('#key').value = LS.get('key', ''); $('#model').value = LS.get('model', DEFAULT_MODEL); }
+}
+addEventListener('hashchange', route);
+
+/* ---------- Carte ---------- */
+let map = null, layer = null, meDot = null;
+function initMap() {
+  if (!window.L) { $('#map').innerHTML = '<div class="empty"><h2>Carte indisponible</h2>Vérifie ta connexion internet.</div>'; return; }
+  map = L.map('map', { zoomControl: false, attributionControl: true }).setView([46.6, 2.4], 5);
+  L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, className: 'toon', attribution: '© OpenStreetMap' }).addTo(map);
+  layer = L.layerGroup().addTo(map);
+}
+function drawPins() {
+  $('#mapcount').textContent = SI.length;
+  if (!map) return;
+  layer.clearLayers();
+  const byId = Object.fromEntries(SP.map(s => [s.id, s]));
+  for (const s of SI) {
+    if (s.lat == null) continue;
+    const sp = byId[s.speciesId];
+    const cls = s.pending ? 'pin mys' : `pin r-${esc(sp ? sp.rarete : 'commune')}${sp && sp.doree ? ' doree' : ''}`;
+    const icon = L.divIcon({ className: '', html: `<div class="${cls}"><img src="${thumbUrl(s)}" alt="">${s.pending ? '<b>?</b>' : ''}</div>`, iconSize: [54, 54], iconAnchor: [27, 69] });
+    L.marker([s.lat, s.lng], { icon, title: s.pending ? 'Mystère à identifier' : sp ? sp.nom : '' }).addTo(layer)
+      .on('click', () => s.pending ? openMystery(s.id) : openSpecies(s.speciesId));
+  }
+}
+function fitAll() {
+  const p = SI.filter(s => s.lat != null).map(s => [s.lat, s.lng]);
+  if (!map) return;
+  if (p.length === 1) map.setView(p[0], 15);
+  else if (p.length) map.fitBounds(p, { padding: [50, 50], maxZoom: 16 });
+}
+function getPos(timeout = 15000) {
+  return new Promise(res => {
+    if (!navigator.geolocation) return res(null);
+    navigator.geolocation.getCurrentPosition(
+      p => res({ lat: p.coords.latitude, lng: p.coords.longitude, acc: Math.round(p.coords.accuracy) }),
+      () => res(null), { enableHighAccuracy: true, timeout, maximumAge: 30000 });
+  });
+}
+$('#locate').onclick = async () => {
+  const p = await getPos();
+  if (!p) return toast("Position introuvable. Autorise la localisation pour VivaDex.");
+  if (!map) return;
+  map.setView([p.lat, p.lng], 16);
+  if (meDot) meDot.remove();
+  meDot = L.circleMarker([p.lat, p.lng], { radius: 10, color: '#1d1b16', weight: 4, fillColor: '#2b6fd6', fillOpacity: 1 }).addTo(map);
+};
+$('#fitall').onclick = () => SI.length ? fitAll() : toast('Pas encore de trouvaille sur la carte.');
+
+/* ---------- Dex ---------- */
+let catFilter = '';
+/* Cases à découvrir : liste d'espèces de la région, gardée dans le téléphone. */
+const localData = () => LS.get('local', null);
+const foundKeys = () => FKEYS ??= { sci: new Set(SP.map(s => slug(s.sci)).filter(Boolean)), nom: new Set(SP.map(s => slug(s.nom)).filter(Boolean)) };
+const isFound = it => {
+  const f = foundKeys(), k = slug(it.scientifique), n = slug(it.nom);
+  return !!((k && f.sci.has(k)) || (n && f.nom.has(n)));
+};
+const localList = () => { const d = localData(); return d && Array.isArray(d.especes) ? d.especes : []; };
+const localFound = () => localList().filter(isFound);
+const localTodo = () => localList().filter(it => !isFound(it));
+
+function renderDex() {
+  const cats = new Set(SP.map(s => s.cat));
+  if (catFilter && catFilter !== '__todo' && !cats.has(catFilter)) catFilter = '';
+  $('#dexsub').textContent = `${SP.length} espèce${SP.length > 1 ? 's' : ''} · ${cats.size} catégorie${cats.size > 1 ? 's' : ''}`;
+  // Mystères en attente
+  const mys = mysteries();
+  $('#mysbox').innerHTML = mys.length ? `<div class="mysbox"><div class="mys-top"><b>${mys.length} mystère${mys.length > 1 ? 's' : ''} à identifier</b>
+      ${LS.get('key', '') ? `<button class="btn sun" id="solveall">Tout identifier</button>` : ''}</div>
+      <div class="mys-list">${mys.map(s => `<button class="mys-th" data-mys="${s.id}" aria-label="Mystère du ${esc(fmtDate(s.date))}"><img src="${thumbUrl(s)}" alt=""><b>?</b></button>`).join('')}</div></div>` : '';
+  // Région
+  const ld = localData(), todo = localTodo(), lfound = localFound(), lcount = localList().length;
+  $('#localbox').innerHTML = ld && lcount
+    ? `<div class="localbox"><div><b>${esc(ld.region || 'Ta région')}</b> : ${lfound.length}/${lcount} trouvées</div>
+        <div class="bar"><i style="width:${lfound.length / lcount * 100}%"></i></div>
+        <button class="x" id="mklocal">Mettre à jour pour ma position</button></div>`
+    : `<div class="localbox"><b>Quelles espèces vivent près de chez toi ?</b>
+        <p class="note" style="margin:4px 0 8px">VivaDex prépare la liste des animaux et plantes de ta région. Ils apparaissent en cases grises à découvrir.</p>
+        <button class="btn" id="mklocal">Voir les espèces de ma région</button></div>`;
+  $('#cats').innerHTML = `<button class="chip ${catFilter ? '' : 'on'}" data-c="">Tout (${SP.length})</button>` +
+    (todo.length ? `<button class="chip ${catFilter === '__todo' ? 'on' : ''}" data-c="__todo">À découvrir (${todo.length})</button>` : '') +
+    CATS.filter(([c]) => cats.has(c)).map(([c, n]) => `<button class="chip ${catFilter === c ? 'on' : ''}" data-c="${c}">${n} (${catCount(c)})</button>`).join('');
+  const q = $('#q').value.trim().toLowerCase();
+  const sort = $('#sort').value;
+  const match = (...t) => !q || t.join(' ').toLowerCase().includes(q);
+  if (catFilter === '__todo' && !todo.length) catFilter = '';
+  const ghosts = (catFilter === '' || catFilter === '__todo') ? localList().map((it, i) => [it, i]).filter(([it]) => !isFound(it) && match(it.nom, it.scientifique)) : [];
+  let list = catFilter === '__todo' ? [] : SP.filter(s => (!catFilter || s.cat === catFilter) && match(s.nom, s.sci, s.race));
+  const cnt = s => spSightings(s.id).length;
+  list.sort(sort === 'nom' ? (a, b) => a.nom.localeCompare(b.nom, 'fr')
+    : sort === 'rar' ? (a, b) => (RAR[b.rarete]?.o ?? 0) - (RAR[a.rarete]?.o ?? 0) || a.num - b.num
+    : sort === 'vu' ? (a, b) => cnt(b) - cnt(a) : (a, b) => a.num - b.num);
+  const cards = list.map(s => {
+    const t = tierOf(cnt(s));
+    return `<button class="card r-${esc(s.rarete)}${s.doree ? ' doree' : ''}" data-id="${esc(s.id)}">
+        <img src="${spThumb(s.id)}" alt="" loading="lazy"><span class="rc rb r-${esc(s.rarete)}">${esc(RAR[s.rarete]?.n || '')}</span>
+        <span class="tags">${t ? `<span class="medal m-${t[1]}">${t[2]}</span>` : ''}${s.doree ? '<span class="goldtag">Dorée</span>' : ''}${s.danger ? `<span class="warn-dot w-${esc(s.danger.niveau)}" aria-label="Attention">${WARN_SVG}</span>` : ''}</span>
+        <div class="t"><span class="n">#${String(s.num).padStart(3, '0')}</span><span class="nm">${esc(s.nom)}</span>
+        ${s.race && s.race !== s.nom ? `<span class="sub">${esc(s.race)}</span>` : ''}</div></button>`;
+  }).join('');
+  const ghostCards = ghosts.map(([it, i]) => `<button class="card ghost" data-todo="${i}">
+      <div class="gpic">${catSvg(it.categorie)}<b>?</b></div>
+      <div class="t"><span class="n">À découvrir</span><span class="nm">${esc(it.nom)}</span></div></button>`).join('');
+  $('#dexgrid').innerHTML = !SP.length && !ghosts.length
+    ? `<div class="empty" style="grid-column:1/-1"><h2>Ton VivaDex est vide</h2>Appuie sur le bouton jaune pour photographier ton premier animal ou ta première plante.</div>`
+    : !cards && !ghostCards ? `<div class="empty" style="grid-column:1/-1">Aucun résultat.</div>`
+    : cards + ghostCards;
+}
+$('#cats').onclick = e => { const b = e.target.closest('.chip'); if (b) { catFilter = b.dataset.c; renderDex(); } };
+$('#dexgrid').onclick = e => {
+  const g = e.target.closest('[data-todo]');
+  if (g) return openTodo(localList()[+g.dataset.todo]);
+  const b = e.target.closest('.card'); if (b) openSpecies(b.dataset.id);
+};
+$('#mysbox').onclick = e => {
+  if (e.target.closest('#solveall')) return autoResolve(true);
+  const m = e.target.closest('[data-mys]'); if (m) openMystery(+m.dataset.mys);
+};
+$('#localbox').onclick = e => { if (e.target.closest('#mklocal')) makeLocal(); };
+
+function openTodo(it) {
+  if (!it) return;
+  const r = RAR[it.rarete] ? it.rarete : 'commune';
+  sheet(`<div class="todo-hero">${catSvg(it.categorie)}<b>?</b></div>
+    <div class="big">À découvrir près de chez toi</div>
+    <h2 class="dname" style="margin-top:4px">${esc(it.nom)}</h2><div class="sci">${esc(it.scientifique)}</div>
+    <div class="row" style="align-items:center"><span class="rb r-${r}">${RAR[r].n}</span><span class="sub">${esc(CATN[it.categorie] || '')}</span></div>
+    ${it.indice ? `<div class="panel" style="background:var(--bg);box-shadow:none;margin-top:14px"><b>Où le chercher ?</b><br>${esc(it.indice)}</div>` : ''}
+    <div class="row"><button class="btn wide alt" id="closeS">Fermer</button></div>`);
+  $('#closeS').onclick = closeSheet;
+}
+let localBusy = false;
+async function makeLocal() {
+  if (localBusy) return;
+  if (!LS.get('key', '')) { toast('Ajoute ta clé Gemini dans Profil.'); location.hash = 'profil'; return; }
+  if (!navigator.onLine) return toast('Il faut du réseau pour préparer la liste.');
+  localBusy = true;
+  const b = $('#mklocal'); if (b) { b.disabled = true; b.textContent = 'Je cherche ta position…'; }
+  const pos = await getPos();
+  if (!pos) { localBusy = false; renderDex(); return toast('Position introuvable. Autorise la localisation pour VivaDex.'); }
+  if ($('#mklocal')) $('#mklocal').textContent = 'Je prépare la liste… (20 secondes environ)';
+  try {
+    const r = await gemini([{ text: `Tu es un naturaliste expert. Liste 40 êtres vivants sauvages qu'un promeneur peut réellement croiser autour de la latitude ${pos.lat.toFixed(2)}, longitude ${pos.lng.toFixed(2)} (dans un rayon d'environ 20 km), en tenant compte des milieux du coin (ville, campagne, forêt, mer, montagne…). Environ 12 oiseaux, 8 mammifères, 8 insectes ou araignées, 3 reptiles ou amphibiens, 7 plantes et 2 champignons. Mélange surtout des espèces communes avec quelques plus rares. Pas d'animaux domestiques.
+Réponds UNIQUEMENT avec un objet JSON, en français : {"region": "nom court de la région ou de la ville", "especes": [{"nom": "nom commun français", "scientifique": "nom latin", "categorie": "exactement une valeur parmi : mammifere, oiseau, reptile, amphibien, poisson, insecte, arachnide, invertebre, plante, champignon", "rarete": "exactement une valeur parmi : commune, peu-commune, rare, legendaire", "indice": "où et quand le chercher, 1 phrase"}]}` }]);
+    const especes = (Array.isArray(r.especes) ? r.especes : []).filter(x => x && x.nom).slice(0, 60).map(x => ({
+      nom: String(x.nom).slice(0, 60), scientifique: String(x.scientifique || '').slice(0, 80),
+      categorie: CATN[x.categorie] ? x.categorie : 'invertebre', rarete: RAR[x.rarete] ? x.rarete : 'commune', indice: String(x.indice || '').slice(0, 200)
+    }));
+    if (!especes.length) throw new Error("La liste est vide. Réessaie.");
+    LS.set('local', { region: String(r.region || '').slice(0, 60), lat: pos.lat, lng: pos.lng, date: Date.now(), especes });
+    catFilter = '__todo';
+    toast(`${especes.length} espèces vivent près de chez toi. À toi de les trouver !`, true);
+  } catch (e) { toast(e.message); }
+  localBusy = false;
+  renderDex();
+}
+$('#q').oninput = renderDex;
+$('#sort').onchange = renderDex;
+
+/* ---------- Fiche espèce ---------- */
+const fmtDate = t => new Date(t).toLocaleString('fr-FR', { day: 'numeric', month: 'long', year: 'numeric', hour: '2-digit', minute: '2-digit' });
+function openSpecies(id) {
+  const s = SP.find(x => x.id === id);
+  if (!s) return;
+  const sights = spSightings(id);
+  const cov = coverOf(id);
+  const hero = cov && cov.photo ? URL.createObjectURL(cov.photo) : spThumb(id);
+  const fact = (k, v, w) => v ? `<div class="fact${w ? ' w' : ''}"><span>${k}</span>${esc(v)}</div>` : '';
+  const o = RAR[s.rarete]?.o ?? 0;
+  const stats = s.stats || [];
+  const score = stats.reduce((t, x) => t + x.valeur, 0);
+  const mini = (k, v) => v ? `<div><span>${k}</span>${esc(v)}</div>` : '';
+  const t = tierOf(sights.length), nt = nextTier(sights.length);
+  const dg = s.danger;
+  sheet(`<div class="tc shine r-${esc(s.rarete)}${t ? ' tier-' + t[1] : ''}${s.doree ? ' doree' : ''}"><div class="tc-in">
+      <div class="tc-head"><span class="tc-name">${esc(s.nom)}</span><span class="tc-stars" aria-label="${esc(RAR[s.rarete]?.n || '')}">${'★'.repeat(o + 1)}${'☆'.repeat(3 - o)}</span></div>
+      <div class="tc-pic"><img src="${hero}" alt=""><span class="tc-type">${esc(CATN[s.cat] || 'Autre')}${s.domestique ? ' · domestique' : ''}</span><span class="tc-num">#${String(s.num).padStart(3, '0')}</span>
+        ${s.doree ? '<span class="tc-gold">Carte dorée</span>' : ''}${t ? `<span class="medal m-${t[1]} tc-medal">${t[2]}</span>` : ''}
+        ${dg ? `<span class="tc-warn w-${esc(dg.niveau)}" aria-label="Attention">${WARN_SVG}</span>` : ''}</div>
+      <div class="tc-sci">${esc(s.sci)}${s.race && s.race !== s.nom ? ' — ' + esc(s.race) : ''}</div>
+      ${stats.length ? stats.map(x => `<div class="tc-stat"><span>${esc(x.nom)}</span><div class="tc-bar"><i style="width:${x.valeur}%"></i></div><b>${x.valeur}</b></div>`).join('')
+        : `<div class="tc-empty">${LS.get('key', '') ? '<button class="btn sun wide" id="mkstats">Créer les statistiques</button>' : 'Ajoute ta clé Gemini dans Profil pour créer les statistiques de cette carte.'}</div>`}
+      <div class="tc-foot">${mini('Taille', s.taille)}${mini('Poids', s.poids)}${mini('Vie', s.longevite)}</div>
+      <div class="tc-date"><span>Trouvé le ${esc(new Date(s.firstSeen || (sights.at(-1) || {}).date || Date.now()).toLocaleDateString('fr-FR', { day: 'numeric', month: 'short', year: 'numeric' }))}</span>${score ? `<b>Score ${score}</b>` : ''}</div>
+    </div></div>
+    <div class="row" style="justify-content:center;margin-top:14px"><span class="rb r-${esc(s.rarete)}">${esc(RAR[s.rarete]?.n || '')}</span></div>
+    <p class="note" style="text-align:center;margin:6px 0 0">${nt ? `Encore ${nt[0] - sights.length} observation${nt[0] - sights.length > 1 ? 's' : ''} pour la carte ${nt[2]}.` : 'Carte au niveau maximum : Or !'}</p>
+    ${dg ? dangerBox(dg) : ''}
+    ${s.description ? `<p>${esc(s.description)}</p>` : ''}
+    <div class="facts">${fact('Statut UICN', s.uicn, 1)}
+      ${fact("Origine / répartition", s.origine, 1)}${fact('Habitat', s.habitat, 1)}${fact('Alimentation', s.alimentation, 1)}</div>
+    ${s.anecdote ? `<div class="panel" style="background:var(--bg);box-shadow:none"><b>Le savais-tu ?</b><br>${esc(s.anecdote)}</div>` : ''}
+    <div id="wiki" class="note"></div>
+    <h3 style="margin:16px 0 2px">Vu ${sights.length} fois</h3>
+    ${sights.length > 1 ? `<p class="note" style="margin:0 0 6px">Touche l'étoile pour choisir la photo de la carte.</p>` : ''}
+    ${sights.map(x => `<div class="sight">${sights.length > 1 ? `<button class="star${x === cov ? ' on' : ''}" data-cover="${x.id}" aria-pressed="${x === cov}" aria-label="${x === cov ? 'Photo de la carte' : 'Mettre cette photo sur la carte'}">${x === cov ? '★' : '☆'}</button>` : ''}<img src="${thumbUrl(x)}" alt=""><div><b>${esc(fmtDate(x.date))}</b><br>
+      <span class="sub">${x.lat != null ? `${x.lat.toFixed(4)}, ${x.lng.toFixed(4)}${x.acc ? ` (±${x.acc} m)` : ''}` : 'Sans position GPS'}</span></div>
+      ${x.lat != null ? `<button class="x" data-go="${x.id}">Carte</button>` : ''}<button class="x" data-del="${x.id}">Suppr.</button></div>`).join('')}
+    <div class="row"><button class="btn wide alt" id="closeS">Fermer</button></div>`,
+    null, cov && cov.photo ? [hero] : []);
+  $('#closeS').onclick = closeSheet;
+  if ($('#mkstats')) $('#mkstats').onclick = () => completeSpecies(s);
+  $('#sheetbody').onclick = e => {
+    const go = e.target.closest('[data-go]'), dl = e.target.closest('[data-del]');
+    if (go) {
+      const x = SI.find(y => y.id === +go.dataset.go);
+      closeSheet();
+      if (x) nav('carte').then(() => setTimeout(() => map && map.setView([x.lat, x.lng], 17), 120));
+    }
+    if (dl) askDelete(+dl.dataset.del, s);
+    const cv = e.target.closest('[data-cover]');
+    if (cv && +cv.dataset.cover !== (cov && cov.id)) {
+      s.cover = +cv.dataset.cover;
+      put('species', s).then(() => { openSpecies(s.id); refresh(); toast('Photo de la carte changée.'); })
+        .catch(() => toast("Impossible d'enregistrer ce choix."));
+    }
+  };
+  loadWiki(s);
+}
+const dangerBox = d => `<div class="danger d-${esc(d.niveau)}" role="alert">${WARN_SVG}<div><b>${d.niveau === 'danger' ? 'Danger !' : 'Attention !'}</b> ${esc(d.message)}</div></div>`;
+async function completeSpecies(s) {
+  const b = $('#mkstats');
+  if (b) { b.disabled = true; b.textContent = 'Création de la carte…'; }
+  try {
+    const r = await gemini([{ text: `Tu es un naturaliste expert. Donne les informations sur cet être vivant : ${s.nom}${s.sci && s.sci !== s.nom ? ` (${s.sci})` : ''}${s.race ? `, race ${s.race}` : ''}, catégorie ${CATN[s.cat] || 'inconnue'}.
+Réponds UNIQUEMENT avec un objet JSON, en français : {${INFO_FIELDS}}` }]);
+    s.stats = cleanStats(r.stats);
+    if (!s.danger) s.danger = cleanDanger(r.danger);
+    for (const k of ['taille', 'poids', 'longevite', 'origine', 'habitat', 'alimentation', 'uicn', 'description', 'anecdote']) if (!s[k] && r[k]) s[k] = String(r[k]);
+    await put('species', s);
+    if (b && b.isConnected) openSpecies(s.id);
+    refresh();
+    toast('Carte créée !', true);
+  } catch (e) {
+    toast(e.message);
+    if (b && b.isConnected) { b.disabled = false; b.textContent = 'Créer les statistiques'; }
+  }
+}
+async function loadWiki(s) {
+  const box = $('#wiki');
+  const show = w => { if (w && w.extract && box) box.innerHTML = `<p style="font-size:15px;color:var(--ink)">${esc(w.extract)}</p><a href="${esc(w.url)}" target="_blank" rel="noopener">Lire plus sur Wikipédia</a>`; };
+  if (s.wiki) return show(s.wiki);
+  for (const t of [s.race || '', s.sci, s.nom].filter(Boolean)) {
+    try {
+      const r = await fetch('https://fr.wikipedia.org/api/rest_v1/page/summary/' + encodeURIComponent(t.replace(/ /g, '_')));
+      if (!r.ok) continue;
+      const j = await r.json();
+      if (j.type === 'disambiguation' || !j.extract) continue;
+      const url = j.content_urls?.mobile?.page || j.content_urls?.desktop?.page || '';
+      if (!/^https:\/\//.test(url)) continue;
+      s.wiki = { extract: j.extract, url };
+      put('species', s).catch(() => {});
+      return show(s.wiki);
+    } catch { return; }
+  }
+}
+function askDelete(sid, s) {
+  const last = spSightings(s.id).length === 1;
+  sheet(`<h2 style="margin-bottom:8px">Supprimer cette observation ?</h2>
+    <p>${last ? `C'est la seule observation de <b>${esc(s.nom)}</b> : l'espèce sera retirée de ton VivaDex.` : 'La photo et la position de cette observation seront effacées.'}</p>
+    <div class="row"><button class="btn alt" id="no">Annuler</button><button class="btn" style="background:#b3261e" id="yes">Supprimer</button></div>`);
+  $('#no').onclick = () => openSpecies(s.id);
+  $('#yes').onclick = async () => {
+    try {
+      await del('sightings', sid);
+      if (last) await del('species', s.id);
+    } catch { return toast("Impossible de supprimer pour le moment."); }
+    if (urls.has(sid)) { URL.revokeObjectURL(urls.get(sid)); urls.delete(sid); }
+    SI = SI.filter(x => x.id !== sid);
+    if (last) SP = SP.filter(x => x.id !== s.id);
+    else if (s.cover === sid) { delete s.cover; put('species', s).catch(() => {}); }
+    touch(); refresh(); closeSheet(); toast('Observation supprimée.');
+  };
+}
+
+/* ---------- Profil ---------- */
+function renderProfile() {
+  const xp = xpTotal(), L = levelOf(xp), a = needFor(L), b = needFor(L + 1);
+  const p = Math.round((xp - a) / (b - a) * 100);
+  $('#lvlnum').textContent = L;
+  $('#ring').style.setProperty('--p', p);
+  $('#title').textContent = TITLES[Math.min(L - 1, TITLES.length - 1)];
+  $('#xpbar').style.width = p + '%';
+  $('#xptxt').textContent = `${xp} XP · encore ${b - xp} XP pour le niveau ${L + 1}`;
+  $('#st-sp').textContent = SP.length;
+  $('#st-ob').textContent = realSI().length;
+  $('#st-ca').textContent = new Set(SP.map(s => s.cat)).size;
+  const max = Math.max(1, ...CATS.map(([c]) => catCount(c)));
+  $('#catbars').innerHTML = CATS.map(([c, n]) => `<div class="catrow"><span>${n}</span><div class="bar"><i style="width:${catCount(c) / max * 100}%"></i></div><em>${catCount(c)}</em></div>`).join('');
+  $('#badges').innerHTML = BADGES.map(g => `<div class="badge ${g.ok() ? '' : 'off'}">${badgeSvg(g.i)}<b>${g.n}</b>${g.d}</div>`).join('');
+}
+$('#savekey').onclick = () => {
+  LS.set('key', $('#key').value.trim());
+  LS.set('model', $('#model').value.trim() || DEFAULT_MODEL);
+  toast('Clé enregistrée.');
+};
+$('#testkey').onclick = async () => {
+  LS.set('key', $('#key').value.trim());
+  LS.set('model', $('#model').value.trim() || DEFAULT_MODEL);
+  if (!LS.get('key', '')) return toast("Colle d'abord ta clé.");
+  toast('Test en cours…');
+  try { await gemini([{ text: 'Réponds en JSON : {"ok":true}' }]); toast('La clé fonctionne !', true); }
+  catch (e) { toast(e.message); }
+};
+
+/* ---------- Sauvegarde ---------- */
+const blobToData = b => new Promise(r => { const f = new FileReader(); f.onload = () => r(f.result); f.readAsDataURL(b); });
+$('#export').onclick = async () => {
+  if (!SI.length) return toast('Rien à sauvegarder pour le moment.');
+  toast('Préparation de la sauvegarde…');
+  const sightings = [];
+  for (const s of SI) sightings.push({ ...s, photo: s.photo ? await blobToData(s.photo) : null, thumb: s.thumb ? await blobToData(s.thumb) : null });
+  const blob = new Blob([JSON.stringify({ app: 'vivadex', v: 1, species: SP, sightings })], { type: 'application/json' });
+  const d = new Date(), name = `vivadex-sauvegarde-${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}.json`;
+  const file = new File([blob], name, { type: 'application/json' });
+  if (navigator.canShare && navigator.canShare({ files: [file] })) {
+    try { await navigator.share({ files: [file], title: 'Sauvegarde VivaDex' }); return; } catch (e) { if (e.name === 'AbortError') return; }
+  }
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob); a.download = name; a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+};
+$('#importbtn').onclick = () => $('#importfile').click();
+$('#importfile').onchange = async e => {
+  const f = e.target.files[0]; e.target.value = '';
+  if (!f) return;
+  try {
+    const data = JSON.parse(await f.text());
+    if (data.app !== 'vivadex' || !Array.isArray(data.species) || !Array.isArray(data.sightings)) throw new Error();
+    toast('Import en cours…');
+    const toBlob = u => typeof u === 'string' && u.startsWith('data:image/') ? fetch(u).then(r => r.blob()) : null;
+    for (const s of data.species) if (s && typeof s.id === 'string') await put('species', s);
+    for (const s of data.sightings) {
+      if (!s || typeof s !== 'object') continue;
+      s.photo = await toBlob(s.photo);
+      s.thumb = await toBlob(s.thumb);
+      if (!s.thumb) continue;
+      await put('sightings', s);
+    }
+    await load(); refresh(); fitAll(); toast(`Sauvegarde importée : ${data.species.length} espèces.`, true);
+  } catch { toast("Ce fichier n'est pas une sauvegarde VivaDex valide."); }
+};
+
+/* ---------- Photo ---------- */
+// Décode la photo une seule fois (avec des solutions de secours pour les vieux téléphones).
+async function decodeImage(file) {
+  try { return await createImageBitmap(file, { imageOrientation: 'from-image' }); } catch {}
+  try { return await createImageBitmap(file); } catch {}
+  const url = URL.createObjectURL(file);
+  try { const img = new Image(); img.src = url; await img.decode(); return img; } finally { URL.revokeObjectURL(url); }
+}
+async function makeImages(file) {
+  const src = await decodeImage(file);
+  const W = src.naturalWidth || src.width, H = src.naturalHeight || src.height;
+  const out = async (max, q) => {
+    const k = Math.min(1, max / Math.max(W, H));
+    const c = document.createElement('canvas');
+    c.width = Math.round(W * k); c.height = Math.round(H * k);
+    c.getContext('2d').drawImage(src, 0, 0, c.width, c.height);
+    const b = await new Promise(r => c.toBlob(r, 'image/jpeg', q));
+    c.width = c.height = 0;
+    if (!b) throw new Error('image');
+    return b;
+  };
+  try { return { big: await out(1280, .82), thumb: await out(360, .75) }; }
+  finally { if (src.close) src.close(); }
+}
+// Lit la date et la position GPS cachées dans une photo JPEG (données EXIF), si elles y sont.
+async function readExif(file) {
+  try {
+    const v = new DataView(await file.slice(0, 256 * 1024).arrayBuffer());
+    if (v.getUint16(0) !== 0xFFD8) return null;
+    let o = 2;
+    while (o + 10 < v.byteLength) {
+      const m = v.getUint16(o), len = v.getUint16(o + 2);
+      if (m === 0xFFE1 && v.getUint32(o + 4) === 0x45786966) return parseTiff(v, o + 10);
+      if ((m & 0xFF00) !== 0xFF00 || m === 0xFFDA) break;
+      o += 2 + len;
+    }
+  } catch {}
+  return null;
+}
+function parseTiff(v, t) {
+  const le = v.getUint16(t) === 0x4949;
+  const u16 = p => v.getUint16(p, le), u32 = p => v.getUint32(p, le);
+  const ifd = off => { const out = {}, n = u16(t + off); for (let i = 0; i < n; i++) { const e = t + off + 2 + i * 12; out[u16(e)] = e; } return out; };
+  const rat = p => u32(p) / (u32(p + 4) || 1);
+  const ascii = e => { const n = u32(e + 4), p = n > 4 ? t + u32(e + 8) : e + 8; let s = ''; for (let i = 0; i < n - 1; i++) s += String.fromCharCode(v.getUint8(p + i)); return s; };
+  const res = {}, i0 = ifd(u32(t + 4));
+  if (i0[0x8769]) {
+    const e = ifd(u32(i0[0x8769] + 8))[0x9003];
+    const m = e && ascii(e).match(/(\d{4}):(\d\d):(\d\d) (\d\d):(\d\d):(\d\d)/);
+    if (m) res.date = new Date(+m[1], m[2] - 1, +m[3], +m[4], +m[5], +m[6]).getTime();
+  }
+  if (i0[0x8825]) {
+    const g = ifd(u32(i0[0x8825] + 8));
+    const dms = e => { const p = t + u32(e + 8); return rat(p) + rat(p + 8) / 60 + rat(p + 16) / 3600; };
+    if (g[2] && g[4]) {
+      let lat = dms(g[2]), lng = dms(g[4]);
+      if (g[1] && ascii(g[1]) === 'S') lat = -lat;
+      if (g[3] && ascii(g[3]) === 'W') lng = -lng;
+      if (isFinite(lat) && isFinite(lng) && (lat || lng) && Math.abs(lat) <= 90 && Math.abs(lng) <= 180) res.pos = { lat, lng, acc: null };
+    }
+  }
+  return res;
+}
+$('#shoot').onclick = () => $('#cam').click();
+$('#gallery').onclick = e => { e.preventDefault(); $('#gal').click(); };
+for (const id of ['#cam', '#gal']) $(id).onchange = e => { const f = e.target.files[0]; e.target.value = ''; if (f) capture(f, id === '#gal'); };
+
+let pend = null, capToken = null;
+// Fin d'une trouvaille en cours (annulée ou finie) : libère l'aperçu.
+const dropPend = p => { if (p && pend === p) { pend = null; URL.revokeObjectURL(p.preview); } };
+async function capture(file, fromGallery) {
+  const tok = {};
+  capToken = tok;
+  sheet(`<div class="spin"></div><p style="text-align:center">Préparation de la photo…</p>`, () => { if (capToken === tok) capToken = null; });
+  let imgs, exif = null;
+  try { [imgs, exif] = await Promise.all([makeImages(file), fromGallery ? readExif(file) : null]); }
+  catch { if (capToken === tok) { capToken = null; closeSheet(); toast("Impossible de lire cette photo."); } return; }
+  if (capToken !== tok) return; // annulé pendant la préparation
+  capToken = null;
+  let date = Date.now(), posP;
+  if (fromGallery) {
+    date = (exif && exif.date) || file.lastModified || Date.now();
+    // Vieille photo sans GPS : on ne met pas la position actuelle, elle serait fausse.
+    posP = exif && exif.pos ? Promise.resolve(exif.pos) : Date.now() - date < 30 * 60 * 1000 ? getPos() : Promise.resolve(null);
+  } else posP = getPos();
+  pend = { big: imgs.big, thumb: imgs.thumb, date, posP, preview: URL.createObjectURL(imgs.thumb) };
+  if (!LS.get('key', '')) return noKey();
+  if (!navigator.onLine) return keepMystery();
+  identify();
+}
+
+/* ---------- Mode sans réseau : les mystères ---------- */
+async function keepMystery() {
+  const p = pend;
+  if (!p) return;
+  if (p.mysteryId) { dropPend(p); closeSheet(); return toast("Toujours pas de réseau. Le mystère t'attend dans le VivaDex."); }
+  sheet(`<div class="spin"></div><p style="text-align:center">Pas de réseau : je garde la photo…</p>`);
+  const pos = await p.posP;
+  try {
+    const s = { speciesId: null, pending: true, date: p.date, lat: pos ? pos.lat : null, lng: pos ? pos.lng : null, acc: pos ? pos.acc : null, photo: p.big, thumb: p.thumb };
+    s.id = await put('sightings', s);
+    SI.push(s);
+    touch();
+  } catch { closeSheet(); return toast("Impossible d'enregistrer (stockage plein ?)."); }
+  URL.revokeObjectURL(p.preview);
+  pend = null;
+  closeSheet();
+  refresh();
+  toast("Pas de réseau : photo gardée en mystère. Je l'identifierai dès que le réseau revient.");
+}
+function mysteryPend(s) {
+  return { big: s.photo, thumb: s.thumb, date: s.date, posP: Promise.resolve(s.lat != null ? { lat: s.lat, lng: s.lng, acc: s.acc } : null), preview: URL.createObjectURL(s.thumb), mysteryId: s.id };
+}
+function openMystery(sid) {
+  const s = SI.find(x => x.id === sid && x.pending);
+  if (!s) return;
+  const img = URL.createObjectURL(s.photo || s.thumb);
+  sheet(`<img class="hero" src="${img}" alt="">
+    <div class="big">Mystère à identifier</div>
+    <p style="margin:4px 0">Photo du ${esc(fmtDate(s.date))}${s.lat != null ? '' : ' (sans position GPS)'}.</p>
+    <div class="row">${LS.get('key', '') ? '<button class="btn sun" id="mid">Identifier maintenant</button>' : ''}<button class="btn alt" id="mname">Écrire le nom moi-même</button></div>
+    <div class="row"><button class="btn alt" id="mx">Fermer</button><button class="btn" style="background:#b3261e" id="mdel">Supprimer</button></div>`, null, [img]);
+  const go = fn => { pend = mysteryPend(s); fn(); };
+  if ($('#mid')) $('#mid').onclick = () => go(() => navigator.onLine ? identify() : keepMystery());
+  $('#mname').onclick = () => go(manualForm);
+  $('#mx').onclick = closeSheet;
+  $('#mdel').onclick = async () => {
+    try { await del('sightings', s.id); } catch { return toast("Impossible de supprimer pour le moment."); }
+    if (urls.has(s.id)) { URL.revokeObjectURL(urls.get(s.id)); urls.delete(s.id); }
+    SI = SI.filter(x => x.id !== s.id);
+    touch(); closeSheet(); refresh(); toast('Mystère supprimé.');
+  };
+}
+// Dès qu'il y a du réseau, identifie les mystères tout seul (si l'IA est assez sûre d'elle).
+let resolving = false;
+async function autoResolve(manual) {
+  if (resolving || !LS.get('key', '') || !navigator.onLine) { if (manual && !navigator.onLine) toast('Pas de réseau pour le moment.'); return; }
+  const list = mysteries();
+  if (!list.length) return;
+  resolving = true;
+  if (manual) toast(`J'identifie ${list.length} mystère${list.length > 1 ? 's' : ''}…`);
+  let solved = 0, left = 0;
+  for (const s of list) {
+    const p = mysteryPend(s);
+    try {
+      const r = await askGemini(p);
+      URL.revokeObjectURL(p.preview);
+      if (r && r.trouve && (+r.confiance || 0) >= 60) {
+        const info = await commit(r, p);
+        if (info) { solved++; celebrate(info, false, 'Mystère résolu : '); }
+      } else left++;
+    } catch (e) {
+      URL.revokeObjectURL(p.preview);
+      if (manual) toast(e.message);
+      break;
+    }
+  }
+  resolving = false;
+  refresh();
+  if (left && (manual || solved)) toast(`${left} mystère${left > 1 ? 's' : ''} trop difficile${left > 1 ? 's' : ''} : ouvre-le${left > 1 ? 's' : ''} dans le VivaDex pour l'identifier toi-même.`);
+}
+addEventListener('online', () => setTimeout(() => autoResolve(false), 1500));
+function noKey() {
+  const p = pend;
+  sheet(`<img class="hero" src="${p.preview}" alt="">
+    <h2 style="margin:14px 0 6px">Ajoute ta clé Gemini</h2>
+    <p>Pour que VivaDex devine tout seul ce que tu as photographié, il faut une clé gratuite. Ça prend 2 minutes, c'est expliqué dans Profil.</p>
+    <div class="row"><button class="btn sun" id="gokey">Ajouter ma clé</button><button class="btn alt" id="manual">Écrire le nom moi-même</button></div>`, () => dropPend(p));
+  $('#gokey').onclick = () => { const p = pend; closeSheet(); dropPend(p); nav('profil').then(() => setTimeout(() => $('#key').focus(), 200)); };
+  $('#manual').onclick = manualForm;
+}
+function manualForm() {
+  const p = pend;
+  sheet(`<h2 style="margin-bottom:6px">C'est quoi ?</h2>
+    <label class="f" for="mn">Nom (ex : Renard roux, Berger allemand)</label><input class="i" id="mn">
+    <label class="f" for="mc">Catégorie</label><select class="i" id="mc">${CATS.map(([c, n]) => `<option value="${c}">${n}</option>`).join('')}</select>
+    <label class="f" for="mr">Rareté</label><select class="i" id="mr">${Object.entries(RAR).map(([k, v]) => `<option value="${k}">${v.n}</option>`).join('')}</select>
+    <div class="row"><button class="btn alt" id="mx">Annuler</button><button class="btn" id="mok">Ajouter</button></div>`, () => dropPend(p));
+  pend = p;
+  $('#mx').onclick = closeSheet;
+  $('#mok').onclick = () => {
+    const nom = $('#mn').value.trim();
+    if (!nom) return toast('Écris un nom.');
+    save({ trouve: true, nom, scientifique: nom, race: '', categorie: $('#mc').value, rarete: $('#mr').value });
+  };
+}
+
+async function identify(hint) {
+  const p = pend;
+  sheet(`<img class="hero" src="${p.preview}" alt=""><div class="spin"></div><p style="text-align:center"><b>VivaDex analyse ta photo…</b></p>`, () => dropPend(p));
+  pend = p;
+  let res;
+  try { res = await askGemini(p, hint); }
+  catch (e) {
+    if (pend !== p) return;
+    if (e.offline) return keepMystery();
+    sheet(`<img class="hero" src="${p.preview}" alt=""><h2 style="margin:14px 0 6px">Oups</h2><p>${esc(e.message)}</p>
+      <div class="row"><button class="btn" id="retry">Réessayer</button><button class="btn alt" id="manual">Écrire le nom moi-même</button></div>`, () => dropPend(p));
+    pend = p;
+    $('#retry').onclick = () => identify(hint);
+    $('#manual').onclick = manualForm;
+    return;
+  }
+  if (pend !== p) return;
+  showResult(res);
+}
+
+async function askGemini(p, hint) {
+  const pos = await Promise.race([p.posP, new Promise(r => setTimeout(() => r(null), 4000))]);
+  const ctx = [];
+  if (pos) ctx.push(`Photo prise vers la latitude ${pos.lat.toFixed(1)}, longitude ${pos.lng.toFixed(1)}.`);
+  ctx.push(`Mois : ${new Date(p.date).toLocaleString('fr-FR', { month: 'long' })}.`);
+  if (hint) ctx.push(`L'utilisateur indique qu'il s'agit de : « ${hint} ». Fais-lui confiance si c'est plausible et donne les infos pour cet être vivant.`);
+  const prompt = `Tu es un naturaliste expert. Identifie l'être vivant principal de cette photo (animal, plante ou champignon) le plus précisément possible : l'espèce exacte, et pour un animal domestique ou d'élevage la race précise (ex : Berger allemand, Maine coon, Frisonne). ${ctx.join(' ')}
+Réponds UNIQUEMENT avec un objet JSON, en français :
+{"trouve": true ou false, "raison": "si trouve=false, explication courte",
+"nom": "nom commun en français (pour un animal domestique : le nom de la race)", "scientifique": "nom latin binomial de l'espèce",
+"race": "race ou variété si domestique, sinon chaîne vide",
+"categorie": "exactement une valeur parmi : mammifere, oiseau, reptile, amphibien, poisson, insecte, arachnide, invertebre, plante, champignon",
+"domestique": true ou false, "confiance": nombre de 0 à 100, "autres": ["2 ou 3 autres possibilités, noms communs"],
+"rarete": "exactement une valeur parmi : commune, peu-commune, rare, legendaire — à quel point c'est rare de le croiser pour un promeneur à cet endroit (legendaire = exceptionnel, très menacé ou presque introuvable)",
+${INFO_FIELDS}}`;
+  const data = (await blobToData(p.big)).split(',')[1];
+  return gemini([{ inline_data: { mime_type: 'image/jpeg', data } }, { text: prompt }]);
+}
+
+function showResult(r) {
+  const p = pend;
+  if (!r || !r.trouve) {
+    sheet(`<img class="hero" src="${p.preview}" alt=""><h2 style="margin:14px 0 6px">Je ne vois pas d'être vivant</h2>
+      <p>${esc(r && r.raison || "Essaie une photo plus nette, avec l'animal ou la plante bien au centre.")}</p>
+      <div class="row"><button class="btn alt" id="cx">Fermer</button><button class="btn" id="fix">Je sais ce que c'est</button></div>`, () => dropPend(p));
+    pend = p;
+    $('#cx').onclick = closeSheet;
+    $('#fix').onclick = () => correct(r);
+    return;
+  }
+  if (!RAR[r.rarete]) r.rarete = 'commune';
+  if (!CATN[r.categorie]) r.categorie = 'invertebre';
+  const known = SP.find(s => s.id === spId(r));
+  const dg = cleanDanger(r.danger);
+  sheet(`${dg ? dangerBox(dg) : ''}<img class="hero" src="${p.preview}" alt="">
+    <div class="big">${known ? `Déjà dans ton VivaDex (vu ${spSightings(known.id).length} fois)` : 'Nouvelle espèce !'}</div>
+    <h2 class="dname" style="margin-top:4px">${esc(r.nom)}</h2>
+    <div class="sci">${esc(r.scientifique)}</div>
+    <div class="row" style="align-items:center"><span class="rb r-${esc(r.rarete)}">${esc(RAR[r.rarete].n)}</span>
+      <span class="sub">${esc(CATN[r.categorie])} · sûr à ${Math.round(+r.confiance || 0)} %</span></div>
+    ${r.description ? `<p>${esc(r.description)}</p>` : ''}
+    <div class="row"><button class="btn sun" id="ok">${known ? 'Ajouter cette observation (+10 XP)' : `Ajouter (+${RAR[r.rarete].xp} XP)`}</button></div>
+    <div class="row"><button class="btn alt" id="fix">Ce n'est pas ça</button><button class="btn alt" id="cx">Annuler</button></div>`, () => dropPend(p));
+  pend = p;
+  $('#ok').onclick = () => save(r);
+  $('#fix').onclick = () => correct(r);
+  $('#cx').onclick = closeSheet;
+}
+function correct(r) {
+  const p = pend;
+  const alts = (r && Array.isArray(r.autres) ? r.autres : []).slice(0, 4);
+  sheet(`<h2 style="margin-bottom:6px">C'est quoi alors ?</h2>
+    ${alts.length ? `<p class="note">Peut-être :</p><div class="chips" id="alts">${alts.map(a => `<button class="chip" data-a="${esc(a)}">${esc(a)}</button>`).join('')}</div>` : ''}
+    <label class="f" for="hn">Ou écris le nom</label><input class="i" id="hn" placeholder="ex : Crocodile du Nil">
+    <div class="row"><button class="btn alt" id="cx">Annuler</button><button class="btn" id="go">Valider</button></div>`, () => dropPend(p));
+  pend = p;
+  const al = $('#alts');
+  if (al) al.onclick = e => { const b = e.target.closest('[data-a]'); if (b) identify(b.dataset.a); };
+  $('#go').onclick = () => { const v = $('#hn').value.trim(); if (v) identify(v); else toast('Écris un nom.'); };
+  $('#cx').onclick = closeSheet;
+}
+
+const slug = s => String(s || '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+const spId = r => slug(r.scientifique || r.nom) + (r.race ? '--' + slug(r.race) : '');
+
+// Enregistre une trouvaille (nouvelle photo, ou mystère qu'on vient d'identifier).
+async function commit(r, p) {
+  const pos = await p.posP;
+  const beforeL = levelOf(xpTotal());
+  const beforeB = new Set(BADGES.filter(b => b.ok()).map(b => b.id));
+  const beforeLocal = new Set(localFound().map(it => it.nom));
+  const id = spId(r);
+  let sp = SP.find(s => s.id === id);
+  const isNew = !sp;
+  if (isNew) {
+    sp = {
+      id, num: SP.reduce((m, s) => Math.max(m, s.num), 0) + 1, nom: r.nom, sci: r.scientifique || '', race: r.race || '',
+      cat: CATN[r.categorie] ? r.categorie : 'invertebre', domestique: !!r.domestique, rarete: RAR[r.rarete] ? r.rarete : 'commune',
+      taille: r.taille || '', poids: r.poids || '', longevite: r.longevite || '', origine: r.origine || '', habitat: r.habitat || '',
+      alimentation: r.alimentation || '', uicn: r.uicn || '', description: r.description || '', anecdote: r.anecdote || '',
+      stats: cleanStats(r.stats), danger: cleanDanger(r.danger), doree: Math.random() < GOLD_CHANCE, firstSeen: p.date
+    };
+  }
+  let s = null;
+  if (p.mysteryId) {
+    s = SI.find(x => x.id === p.mysteryId);
+    if (!s) return null; // le mystère a été supprimé entre-temps : on ne le recrée pas
+  }
+  try {
+    if (isNew) await put('species', sp);
+    if (s) { await put('sightings', { ...s, speciesId: id, pending: undefined }); s.speciesId = id; delete s.pending; }
+    else {
+      s = { speciesId: id, date: p.date, lat: pos ? pos.lat : null, lng: pos ? pos.lng : null, acc: pos ? pos.acc : null, photo: p.big, thumb: p.thumb };
+      s.id = await put('sightings', s);
+      SI.push(s);
+    }
+    if (isNew) SP.push(sp);
+  } catch { toast("Impossible d'enregistrer (stockage plein ?)."); return null; }
+  touch();
+  return { sp, isNew, pos, beforeL, beforeB, beforeLocal, count: spSightings(id).length };
+}
+function celebrate(info, navigate, prefix) {
+  const { sp, isNew, pos, beforeL, beforeB, beforeLocal, count } = info;
+  const xp = RAR[sp.rarete].xp * (sp.doree ? 2 : 1);
+  toast(prefix ? `${prefix}${sp.nom} !` : isNew ? `Nouvelle espèce : ${sp.nom} ! +${xp} XP` : `Observation ajoutée : ${sp.nom}. +10 XP`, isNew);
+  let d = 500;
+  const later = (msg, gold) => { setTimeout(() => toast(msg, gold), d); d += 700; };
+  if (isNew && sp.doree) later(`CARTE DORÉE ! Une chance sur 20. XP doublés : +${xp} XP`, true);
+  if (isNew && sp.danger) later(`${sp.danger.niveau === 'danger' ? 'Danger' : 'Attention'} : ${sp.danger.message}`);
+  if (!isNew) { const t = TIERS.find(x => x[0] === count); if (t) later(`Ta carte ${sp.nom} passe au niveau ${t[2]} !`, true); }
+  if (localFound().some(it => !beforeLocal.has(it.nom))) later('Une case de ta région est découverte !', true);
+  if (navigate && !pos) later("Pas de position GPS : cette trouvaille n'apparaît pas sur la carte.");
+  const L = levelOf(xpTotal());
+  if (L > beforeL) later(`Niveau ${L} ! Tu es maintenant ${TITLES[Math.min(L - 1, TITLES.length - 1)]}.`, true);
+  BADGES.filter(b => b.ok() && !beforeB.has(b.id)).forEach(b => later(`Badge débloqué : ${b.n}`, true));
+  if (!navigate) return;
+  if (isNew) nav('dex').then(() => setTimeout(() => openSpecies(sp.id), 200));
+  else if (pos && map) nav('carte').then(() => setTimeout(() => map.setView([pos.lat, pos.lng], 16), 150));
+}
+async function save(r) {
+  const p = pend;
+  if (!p) return;
+  sheet(`<div class="spin"></div><p style="text-align:center">Enregistrement…</p>`);
+  const info = await commit(r, p);
+  URL.revokeObjectURL(p.preview);
+  pend = null;
+  closeSheet();
+  refresh();
+  if (info) celebrate(info, true);
+}
+
+/* ---------- Gemini ---------- */
+async function gemini(parts) {
+  const key = LS.get('key', ''), model = LS.get('model', DEFAULT_MODEL) || DEFAULT_MODEL;
+  let r;
+  const ctl = new AbortController(), tm = setTimeout(() => ctl.abort(), 60000);
+  try {
+    r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
+      method: 'POST', signal: ctl.signal,
+      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
+      body: JSON.stringify({ contents: [{ role: 'user', parts }], generationConfig: { responseMimeType: 'application/json', temperature: 0.2 } })
+    });
+  } catch {
+    const e = new Error(ctl.signal.aborted ? 'Le réseau est trop lent. Réessaie plus tard.' : 'Pas de connexion internet. Réessaie quand tu as du réseau.');
+    e.offline = true; throw e;
+  } finally { clearTimeout(tm); }
+  if (!r.ok) {
+    let msg = '';
+    try { msg = (await r.json()).error?.message || ''; } catch {}
+    if (r.status === 400 && /key/i.test(msg)) throw new Error('Ta clé Gemini ne marche pas. Vérifie-la dans Profil.');
+    if (r.status === 403) throw new Error("Ta clé Gemini est refusée. Vérifie-la dans Profil.");
+    if (r.status === 404) throw new Error(`Le modèle « ${model} » n'existe pas. Remets « ${DEFAULT_MODEL} » dans Profil.`);
+    if (r.status === 429) throw new Error('Limite gratuite atteinte pour le moment. Réessaie dans un peu.');
+    if (r.status >= 500) throw new Error('Gemini est surchargé. Réessaie dans quelques secondes.');
+    throw new Error('Erreur Gemini : ' + (msg || r.status));
+  }
+  let j;
+  try { j = await r.json(); } catch { throw new Error("Réponse de Gemini illisible. Réessaie."); }
+  const txt = (j.candidates?.[0]?.content?.parts || []).filter(x => !x.thought).map(x => x.text || '').join('').replace(/^```(json)?|```$/g, '').trim();
+  try { return JSON.parse(txt); } catch { throw new Error("Réponse de Gemini illisible. Réessaie."); }
+}
+
+/* ---------- Installation & démarrage ---------- */
+let installEvt = null;
+addEventListener('beforeinstallprompt', e => { e.preventDefault(); installEvt = e; $('#installpanel').classList.remove('hide'); });
+$('#installbtn').onclick = async () => { if (!installEvt) return; installEvt.prompt(); await installEvt.userChoice; installEvt = null; $('#installpanel').classList.add('hide'); };
+if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) navigator.serviceWorker.register('sw.js').catch(() => {});
+
+function refresh() {
+  drawPins();
+  if ($('#v-dex').classList.contains('on')) renderDex();
+  if ($('#v-profil').classList.contains('on')) renderProfile();
+}
+
+initMap();
+route();
+load().then(() => { refresh(); fitAll(); setTimeout(() => autoResolve(false), 2000); });
+}

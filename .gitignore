@@ -1,0 +1,6 @@
+# Jamais de clé, de sauvegarde perso ni de photo dans le dépôt
+.env
+*.key
+vivadex-sauvegarde-*.json
+*.jpg
+*.jpeg

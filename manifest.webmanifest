@@ -1,0 +1,16 @@
+{
+  "name": "VivaDex",
+  "short_name": "VivaDex",
+  "description": "Photographie les animaux et les plantes que tu croises et complète ton dex.",
+  "lang": "fr",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#eef4ea",
+  "theme_color": "#174a32",
+  "icons": [
+    { "src": "icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any maskable" },
+    { "src": "icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable" }
+  ]
+}
