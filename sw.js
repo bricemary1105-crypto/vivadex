@@ -1,5 +1,5 @@
 // Garde l'appli disponible sans réseau. Changer le numéro à chaque mise en ligne.
-const CACHE = 'vivadex-v12';
+const CACHE = 'vivadex-v13';
 const SHELL = ['./', 'index.html', 'app.js', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png'];
 // Carte et polices : gardées dès la première ouverture (les mêmes adresses que dans index.html).
 const CDN = 'https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/';

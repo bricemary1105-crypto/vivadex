@@ -10,9 +10,10 @@ const LS = {
   set(k, v) { try { localStorage.setItem(LS_PRE + k, JSON.stringify(v)); return true; } catch { return false; } }
 };
 const DEFAULT_MODEL = 'gemini-flash-latest';
-// timeout : délai max de l'IA (ms). sur : sous ce % de confiance, c'est le joueur qui choisit.
+const FAST_MODEL = 'gemini-flash-lite-latest'; // plus rapide : prend le relais si le modèle normal traîne ou sature
+// timeout : délai max de l'IA (ms), pour chaque modèle essayé. sur : sous ce % de confiance, c'est le joueur qui choisit.
 // carte + fete : durées des animations de capture, 3 secondes au plus à elles deux.
-const CONF = { timeout: 45000, sur: 75, carte: 1700, fete: 1300 };
+const CONF = { timeout: 20000, sur: 75, carte: 1700, fete: 1300 };
 
 const CATS = [
   ['mammifere', 'Mammifères'], ['oiseau', 'Oiseaux'], ['reptile', 'Reptiles'], ['amphibien', 'Amphibiens'],
@@ -29,8 +30,8 @@ const RAR = {
 const INFO_FIELDS = `"taille": "taille moyenne adulte", "poids": "poids moyen adulte (chaîne vide si pas pertinent)", "longevite": "espérance de vie",
 "origine": "région d'origine et répartition", "habitat": "habitat", "alimentation": "régime alimentaire (ou mode de nutrition)",
 "uicn": "statut UICN en français (ou « Non évalué », ou « Domestique »)", "description": "2 phrases de description", "anecdote": "un fait surprenant, 1 à 2 phrases",
-"stats": [exactement 5 objets {"nom": "...", "valeur": entier de 0 à 100}. Pour un animal : Force, Vitesse, Intelligence, Défense, Discrétion, notées en comparaison avec l'ensemble des animaux (ex : Crocodile du Nil Force 92, Coccinelle Force 3 mais Défense 45). Pour une plante ou un champignon : Taille, Résistance, Longévité, Toxicité, Croissance, notées en comparaison avec l'ensemble des plantes et champignons. Sois réaliste et cohérent.],
-"danger": {"niveau": "exactement une valeur parmi : aucun, attention, danger", "message": "si attention ou danger : conseil très court pour un enfant ou un promeneur (ex : « Venimeux : ne t'approche pas », « Toxique : ne le touche pas et ne le mange surtout pas », « Peut mordre »). Chaîne vide si aucun."}`;
+"stats": [exactement 5 objets {"nom": "...", "valeur": entier de 0 à 100}. Pour un animal : Force, Vitesse, Intelligence, Défense, Discrétion, notées en comparaison avec l'ensemble des animaux (ex : Crocodile du Nil Force 92, Coccinelle Force 3 mais Défense 45). Pour une plante ou un champignon : Taille, Résistance, Longévité, Toxicité, Croissance, notées en comparaison avec l'ensemble des plantes et champignons. Sois réaliste et cohérent.]`;
+const DANGER_FIELD = `"danger": {"niveau": "exactement une valeur parmi : aucun, attention, danger", "message": "si attention ou danger : conseil très court pour un enfant ou un promeneur (ex : « Venimeux : ne t'approche pas », « Toxique : ne le touche pas et ne le mange surtout pas », « Peut mordre »). Chaîne vide si aucun."}`;
 const INFO_KEYS = ['taille', 'poids', 'longevite', 'origine', 'habitat', 'alimentation', 'uicn', 'description', 'anecdote'];
 // Forme exacte de la réponse demandée à Gemini (JSON strict).
 const TXT = { type: 'STRING' }, oneOf = l => ({ type: 'STRING', enum: l }), obj = (p, r = Object.keys(p)) => ({ type: 'OBJECT', properties: p, required: r });
@@ -38,10 +39,9 @@ const ID_SCHEMA = obj({
   etat: oneOf(['ok', 'floue', 'aucun']), raison: TXT, nom: TXT, scientifique: TXT, race: TXT,
   categorie: oneOf(CATS.map(c => c[0])), domestique: { type: 'BOOLEAN' }, confiance: { type: 'INTEGER' },
   possibilites: { type: 'ARRAY', items: obj({ nom: TXT, scientifique: TXT, categorie: oneOf(CATS.map(c => c[0])), confiance: { type: 'INTEGER' } }) },
-  rarete: oneOf(Object.keys(RAR)), ...Object.fromEntries(INFO_KEYS.map(k => [k, TXT])),
-  stats: { type: 'ARRAY', items: obj({ nom: TXT, valeur: { type: 'INTEGER' } }) },
+  rarete: oneOf(Object.keys(RAR)),
   danger: obj({ niveau: oneOf(['aucun', 'attention', 'danger']), message: TXT })
-}, ['etat', 'nom', 'scientifique', 'race', 'categorie', 'confiance', 'possibilites', 'rarete']);
+}, ['etat', 'nom', 'scientifique', 'race', 'categorie', 'confiance', 'possibilites', 'rarete', 'danger']);
 const NOEAT = '<div class="danger d-attention noeat" role="note"><div><b>Ne jamais consommer sur base de l\'appli</b></div></div>';
 const noEat = cat => cat === 'plante' || cat === 'champignon' ? NOEAT : '';
 const cleanDanger = d => d && (d.niveau === 'attention' || d.niveau === 'danger') && d.message ? { niveau: d.niveau, message: String(d.message).slice(0, 220) } : null;
@@ -586,7 +586,7 @@ async function makeLocal() {
   if ($('#mklocal')) $('#mklocal').textContent = 'Je prépare la liste… (20 secondes environ)';
   try {
     const r = await gemini([{ text: `Tu es un naturaliste expert. Liste 40 êtres vivants sauvages qu'un promeneur peut réellement croiser autour de la latitude ${pos.lat.toFixed(2)}, longitude ${pos.lng.toFixed(2)} (dans un rayon d'environ 20 km), en tenant compte des milieux du coin (ville, campagne, forêt, mer, montagne…). Environ 12 oiseaux, 8 mammifères, 8 insectes ou araignées, 3 reptiles ou amphibiens, 7 plantes et 2 champignons. Mélange surtout des espèces communes avec quelques plus rares. Pas d'animaux domestiques.
-Réponds UNIQUEMENT avec un objet JSON, en français : {"region": "nom court de la région ou de la ville", "especes": [{"nom": "nom commun français", "scientifique": "nom latin", "categorie": "exactement une valeur parmi : mammifere, oiseau, reptile, amphibien, poisson, insecte, arachnide, invertebre, plante, champignon", "rarete": "exactement une valeur parmi : commune, peu-commune, rare, legendaire", "indice": "où et quand le chercher, 1 phrase"}]}` }]);
+Réponds UNIQUEMENT avec un objet JSON, en français : {"region": "nom court de la région ou de la ville", "especes": [{"nom": "nom commun français", "scientifique": "nom latin", "categorie": "exactement une valeur parmi : mammifere, oiseau, reptile, amphibien, poisson, insecte, arachnide, invertebre, plante, champignon", "rarete": "exactement une valeur parmi : commune, peu-commune, rare, legendaire", "indice": "où et quand le chercher, 1 phrase"}]}` }], null, CONF.timeout * 3);
     const especes = cleanLocal(Array.isArray(r.especes) ? r.especes : []);
     if (!especes.length) throw new Error("La liste est vide. Réessaie.");
     LS.set('local', { region: String(r.region || '').slice(0, 60), lat: pos.lat, lng: pos.lng, date: Date.now(), especes });
@@ -641,7 +641,11 @@ function openSpecies(id) {
     <div class="row stick"><button class="btn wide alt" id="closeS">Fermer</button></div>`,
     null, cov && cov.photo ? [hero] : []);
   $('#closeS').onclick = closeSheet;
-  if ($('#mkstats')) $('#mkstats').onclick = () => completeSpecies(s);
+  if ($('#mkstats')) {
+    $('#mkstats').onclick = () => completeSpecies(s);
+    // Les infos se remplissent toutes seules à la première ouverture (un seul essai, sinon le bouton reste).
+    if (navigator.onLine && !tried.has(s.id)) { tried.add(s.id); completeSpecies(s, true); }
+  }
   $('#sheetbody').onclick = e => {
     const go = e.target.closest('[data-go]'), dl = e.target.closest('[data-del]');
     if (go) {
@@ -662,21 +666,23 @@ function openSpecies(id) {
   loadWiki(s);
 }
 const dangerBox = d => `<div class="danger d-${esc(d.niveau)}" role="alert">${WARN_SVG}<div><b>${d.niveau === 'danger' ? 'Danger !' : 'Attention !'}</b> ${esc(d.message)}</div></div>`;
-async function completeSpecies(s) {
+const tried = new Set();
+async function completeSpecies(s, auto) {
   const b = $('#mkstats');
-  if (b) { b.disabled = true; b.textContent = 'Création de la carte…'; }
+  if (b) { b.disabled = true; b.textContent = 'Je prépare les infos…'; }
   try {
     const r = await gemini([{ text: `Tu es un naturaliste expert. Donne les informations sur cet être vivant : ${s.nom}${s.sci && s.sci !== s.nom ? ` (${s.sci})` : ''}${s.race ? `, race ${s.race}` : ''}, catégorie ${CATN[s.cat] || 'inconnue'}.
-Réponds UNIQUEMENT avec un objet JSON, en français : {${INFO_FIELDS}}` }]);
+Réponds UNIQUEMENT avec un objet JSON, en français : {${INFO_FIELDS},
+${DANGER_FIELD}}` }], null, CONF.timeout * 1.5);
     s.stats = cleanStats(r.stats);
     if (!s.danger) s.danger = cleanDanger(r.danger);
     for (const k of INFO_KEYS) if (!s[k] && r[k]) s[k] = String(r[k]);
     await saveSp(s);
-    if (b && b.isConnected) openSpecies(s.id);
+    if (b && b.isConnected) { const y = $('#sheet').scrollTop; openSpecies(s.id); $('#sheet').scrollTop = y; }
     refresh();
-    toast('Carte créée !', true);
+    if (!auto) toast('Carte créée !', true);
   } catch (e) {
-    toast(e.message);
+    if (!auto) toast(e.message);
     if (b && b.isConnected) { b.disabled = false; b.textContent = 'Créer les statistiques'; }
   }
 }
@@ -743,7 +749,8 @@ $('#testkey').onclick = async () => {
   LS.set('model', $('#model').value.trim() || DEFAULT_MODEL);
   if (!LS.get('key', '')) return toast("Colle d'abord ta clé.");
   toast('Test en cours…');
-  try { await gemini([{ text: 'Réponds en JSON : {"ok":true}' }]); toast('La clé fonctionne !', true); }
+  const t = Date.now();
+  try { await gemini([{ text: 'Réponds en JSON : {"ok":true}' }]); toast(`La clé fonctionne ! Réponse en ${((Date.now() - t) / 1000).toFixed(1).replace('.', ',')} s.`, true); }
   catch (e) { toast(e.message); }
 };
 
@@ -1263,7 +1270,7 @@ const refuse = p => { discard(p); closeSheet(); };
 async function identify(hint) {
   const p = pend;
   hint = typeof hint === 'string' ? hint : '';
-  sheet(`<div class="scan"><img class="hero" src="${p.preview}" alt=""><i></i></div><div class="wait"><div class="flip-b mini">${catSvg('mammifere')}<b>?</b></div></div><p style="text-align:center"><b>VivaDex analyse ta photo…</b><br><span class="sub">Qui se cache derrière cette carte ?</span></p>`, () => dropPend(p));
+  sheet(`<div class="scan"><img class="hero" src="${p.preview}" alt=""><i></i></div><div class="wait"><div class="flip-b mini">${catSvg('mammifere')}<b>?</b></div></div><p style="text-align:center"><b>VivaDex analyse ta photo…</b><br><span class="sub" id="astate">Qui se cache derrière cette carte ?</span></p>`, () => dropPend(p));
   pend = p;
   let res;
   try { res = await askGemini(p, hint); }
@@ -1341,9 +1348,9 @@ Réponds UNIQUEMENT avec un objet JSON, en français :
 "domestique": true ou false, "confiance": entier de 0 à 100,
 "possibilites": [exactement 3 espèces possibles, de la plus à la moins probable, la première étant ta réponse : {"nom": "nom commun français", "scientifique": "nom latin", "categorie": "même liste", "confiance": entier de 0 à 100}],
 "rarete": "exactement une valeur parmi : commune, peu-commune, rare, legendaire — à quel point c'est rare de le croiser pour un promeneur à cet endroit (legendaire = exceptionnel, très menacé ou presque introuvable)",
-${INFO_FIELDS}}`;
+${DANGER_FIELD}}`;
   const data = (await blobToData(await forUpload(p.big || p.thumb))).split(',')[1];
-  return readAnswer(await gemini([{ inline_data: { mime_type: 'image/jpeg', data } }, { text: prompt }], ID_SCHEMA));
+  return readAnswer(await gemini([{ inline_data: { mime_type: 'image/jpeg', data } }, { text: prompt }], ID_SCHEMA, CONF.timeout, () => { const a = $('#astate'); if (a && pend === p) a.textContent = "C'est un peu long… j'essaie une IA plus rapide."; }));
 }
 // Vérifie et nettoie la réponse : rien de bizarre n'entre dans la collection.
 function readAnswer(r) {
@@ -1506,12 +1513,29 @@ const ERR = {
   autre: "Gemini a renvoyé une erreur. Réessaie plus tard."
 };
 const fail = code => Object.assign(new Error(ERR[code]), { code });
-async function gemini(parts, schema) {
-  const key = LS.get('key', ''), model = LS.get('model', DEFAULT_MODEL) || DEFAULT_MODEL;
-  if (!/^[\x21-\x7e]+$/.test(key)) throw fail('cle'); // espace ou « … » copié avec la clé
-  const ctl = new AbortController(), tm = setTimeout(() => ctl.abort(), CONF.timeout);
+// Essaie le modèle choisi, puis le modèle rapide s'il traîne, sature ou n'existe plus.
+let slowUntil = 0; // après un raté, on commence par le rapide pendant 10 minutes
+async function gemini(parts, schema, ms = CONF.timeout, onSwitch) {
+  if (!/^[\x21-\x7e]+$/.test(LS.get('key', ''))) throw fail('cle'); // espace ou « … » copié avec la clé
+  const model = LS.get('model', DEFAULT_MODEL) || DEFAULT_MODEL;
+  let list = [...new Set([model, FAST_MODEL])], first = null;
+  if (Date.now() < slowUntil) list = list.reverse();
+  for (const m of list) {
+    try { return await askModel(m, parts, schema, ms); }
+    catch (e) {
+      if (!['delai', 'serveur', 'quota', 'modele'].includes(e.code)) throw first && e.code !== 'offline' ? first : e;
+      first ||= e;
+      if (m === model && model !== FAST_MODEL) slowUntil = Date.now() + 600000;
+      if (onSwitch) onSwitch();
+    }
+  }
+  throw first;
+}
+async function askModel(model, parts, schema, ms, simple) {
+  const key = LS.get('key', ''), ctl = new AbortController(), tm = setTimeout(() => ctl.abort(), ms);
   const generationConfig = { responseMimeType: 'application/json', temperature: 0.2 };
-  if (schema) generationConfig.responseSchema = schema;
+  if (!simple) generationConfig.thinkingConfig = { thinkingLevel: 'low' }; // réflexion courte : bien plus rapide
+  if (schema && !simple) generationConfig.responseSchema = schema;
   let r, body;
   try {
     r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
@@ -1526,7 +1550,7 @@ async function gemini(parts, schema) {
   try { j = JSON.parse(body); } catch {}
   if (!r.ok) {
     if (r.status === 401 || r.status === 403 || (r.status === 400 && /api.?key/i.test(body))) throw fail('cle');
-    if (r.status === 400 && schema) return gemini(parts); // modèle qui n'accepte pas le format strict : le texte de la demande suffit
+    if (r.status === 400 && !simple) return askModel(model, parts, schema, ms, true); // réglage refusé par ce modèle : on redemande sans
     throw fail(r.status === 429 ? 'quota' : r.status === 404 ? 'modele' : r.status >= 500 ? 'serveur' : 'autre');
   }
   if (!j) throw fail('json');

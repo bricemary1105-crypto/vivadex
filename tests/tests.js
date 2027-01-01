@@ -33,6 +33,8 @@ async function ouvrir() {
     if (u.includes('wikipedia')) return new F.Response('{}', { status: 404 });
     if (!u.includes('generativelanguage')) return vrai(u, o);
     IA.appels.push({ url: u, headers: o.headers, body: JSON.parse(o.body) });
+    if (IA.lents && IA.lents.test(u)) await new Promise((r, j) => o.signal.addEventListener('abort', () => j(new F.DOMException('x', 'AbortError'))));
+    if (IA.sature && IA.sature.test(u)) return new F.Response('{}', { status: IA.code || 503 });
     if (IA.delay) await new Promise((r, j) => { const t = setTimeout(r, IA.delay); o.signal && o.signal.addEventListener('abort', () => { clearTimeout(t); j(new F.DOMException('x', 'AbortError')); }); });
     if (IA.mode === 'coupure') throw new F.TypeError('Failed to fetch');
     if (IA.status !== 200) return new F.Response(JSON.stringify({ error: { message: IA.msg || 'erreur' } }), { status: IA.status });
@@ -48,7 +50,7 @@ async function vider() {
 async function neuf() { // appli vide et réglages par défaut
   if (!V) await ouvrir();
   await vider(); await ouvrir();
-  Object.assign(IA, { rep: fiche(), appels: [], status: 200, mode: 'ok', delay: 0, msg: '' });
+  Object.assign(IA, { rep: fiche(), appels: [], status: 200, mode: 'ok', delay: 0, msg: '', lents: null, sature: null, code: 0 });
   GPS.pos = { latitude: 48.8566, longitude: 2.3522, accuracy: 8 };
   V.LS.set('key', 'CLE-DE-TEST');
   F.Math.random = () => 0.5;
@@ -155,6 +157,27 @@ test('mystères : l\'IA hésite, le mystère garde les 3 choix et n\'est pas ren
   await neuf(); reseau(false); await photo(); await until(() => V.mysteries().length === 1, 'mystère'); reseau(true); IA.rep = fiche({ confiance: 40 });
   await V.autoResolve(false); await V.autoResolve(false); eq(IA.appels.length, 1); V.openMystery(V.SI[0].id); eq(D.querySelectorAll('.choice').length, 3);
   tap('[data-choix="0"]'); await attendFeuille('#ok'); tap('#ok'); await until(() => V.SP.length === 1, 'ajout'); eq(V.mysteries().length, 0);
+});
+
+/* ===== Vitesse de l'IA ===== */
+const modele = i => IA.appels[i].url.match(/models\/([^:]+)/)[1];
+test('vitesse : réflexion courte, et seulement l\'essentiel dans la première demande', async () => {
+  await neuf(); await photo(); await attendFeuille('#ok'); const g = IA.appels[0].body.generationConfig, t = JSON.stringify(IA.appels[0].body);
+  eq(g.thinkingConfig, { thinkingLevel: 'low' }); ok(!('stats' in g.responseSchema.properties) && !t.includes('longevite') && !t.includes('anecdote'), 'infos en trop'); ok(t.includes('danger'));
+});
+test('vitesse : le modèle traîne, le rapide prend le relais et reste premier ensuite', async () => {
+  await neuf(); V.CONF.timeout = 300; IA.lents = /flash-latest/; await photo(); await attendFeuille('#ok'); eq([modele(0), modele(1)], ['gemini-flash-latest', 'gemini-flash-lite-latest']); tap('#cx'); await W(100);
+  await photo(); await attendFeuille('#ok'); eq([IA.appels.length, modele(2)], [3, 'gemini-flash-lite-latest']);
+});
+for (const code of [503, 429, 404]) test(`vitesse : erreur ${code} du modèle normal, le rapide répond`, async () => { await neuf(); IA.sature = /flash-latest/; IA.code = code; await photo(); await attendFeuille('#ok'); eq(IA.appels.length, 2); });
+test('vitesse : les infos arrivent après, toutes seules, dans la fiche', async () => {
+  await neuf(); const court = fiche(); delete court.stats; delete court.description; IA.rep = n => n === 1 ? court : { stats: [{ nom: 'Force', valeur: 44 }], description: 'Arrivé après.', taille: '60 cm' };
+  await photo(); await attendFeuille('#ok'); tap('#ok'); await until(() => q('.tc-stat') && txt('#sheetbody').includes('Arrivé après.'), 'infos'); eq(IA.appels.length, 2); ok(!('inline_data' in IA.appels[1].body.contents[0].parts[0]), 'photo renvoyée pour rien');
+  const s = (await base()).sp[0]; eq([s.taille, s.stats[0].valeur, V.xpTotal()], ['60 cm', 44, 120]);
+});
+test('vitesse : si les infos ratent, la carte reste et un bouton permet de réessayer', async () => {
+  await neuf(); const court = fiche(); delete court.stats; IA.rep = n => n === 1 ? court : 'cassé {'; await photo(); await attendFeuille('#ok'); tap('#ok'); await until(() => q('#mkstats') && !q('#mkstats').disabled && IA.appels.length === 2, 'bouton');
+  IA.rep = { stats: [{ nom: 'Force', valeur: 5 }] }; tap('#mkstats'); await until(() => q('.tc-stat'), 'infos'); eq(V.SP.length, 1);
 });
 
 /* ===== Étape 3 : collection ===== */
@@ -310,7 +333,7 @@ test('téléphone : fiche installable', async () => {
 test('téléphone : mystères identifiés tout seuls au retour du réseau', async () => {
   await neuf(); reseau(false); for (let i = 0; i < 2; i++) { const n = V.SI.length; await photo('cam', await image(300 + i, 200)); await until(() => V.SI.length > n, 'mystère'); } eq([V.mysteries().length, IA.appels.length], [2, 0]);
   IA.rep = n => n === 1 ? 'illisible {' : fiche(); reseau(true); F.dispatchEvent(new F.Event('online')); await until(() => V.SP.length === 1, 'identification', 8000); eq(V.mysteries().length, 1, 'le raté ne bloque pas l\'autre');
-  IA.rep = fiche(); D.dispatchEvent(new F.Event('visibilitychange')); await until(() => !V.mysteries().length, 'retour sur l\'appli', 8000); eq(V.spSightings(V.SP[0].id).length, 2);
+  IA.rep = fiche(); D.dispatchEvent(new F.Event('visibilitychange')); await until(() => !V.mysteries().length && V.spSightings(V.SP[0].id).length === 2, 'retour sur l\'appli', 8000); await W(200); eq((await base()).si.filter(s => s.pending).length, 0);
 });
 
 /* ----- lancement ----- */
