@@ -15,3 +15,9 @@ Pas encore faites. À reprendre un autre jour.
 ## Pratique
 - **Chants d'oiseaux** : enregistrer un chant avec le micro pour reconnaître un oiseau sans le voir.
 - **Envoyer une carte en image** (WhatsApp, Snap…).
+
+## Notées pendant les améliorations de janvier 2027 (pas codées)
+- **Corriger une espèce déjà enregistrée** sans supprimer la photo (ex : c'était un loup, pas un renard).
+- **Corriger la date** d'une trouvaille venue de la galerie.
+- **Regrouper deux espèces en double** déjà présentes dans le VivaDex.
+- **Sauvegarde automatique** dans un dossier du téléphone ou un cloud choisi.

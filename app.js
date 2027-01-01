@@ -2,9 +2,12 @@
 {
 const $ = (s, r = document) => r.querySelector(s);
 const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+// Espace de test (?espace=test) : autre base, autres réglages. Ne touche jamais à la vraie collection.
+const TEST = new URLSearchParams(location.search).get('espace') === 'test';
+const DB_NAME = TEST ? 'vivadex-test' : 'vivadex', LS_PRE = TEST ? 'vdtest_' : 'vd_';
 const LS = {
-  get(k, d) { try { const v = localStorage.getItem('vd_' + k); return v == null ? d : JSON.parse(v); } catch { return d; } },
-  set(k, v) { try { localStorage.setItem('vd_' + k, JSON.stringify(v)); } catch {} }
+  get(k, d) { try { const v = localStorage.getItem(LS_PRE + k); return v == null ? d : JSON.parse(v); } catch { return d; } },
+  set(k, v) { try { localStorage.setItem(LS_PRE + k, JSON.stringify(v)); return true; } catch { return false; } }
 };
 const DEFAULT_MODEL = 'gemini-flash-latest';
 
@@ -37,29 +40,35 @@ const TITLES = ['Promeneur', 'Curieux', 'Explorateur', 'Pisteur', 'Observateur',
 /* ---------- Stockage (IndexedDB) ---------- */
 let dbp;
 const db = () => dbp ??= new Promise((res, rej) => {
-  const r = indexedDB.open('vivadex', 1);
+  const r = indexedDB.open(DB_NAME, 1);
   r.onupgradeneeded = () => {
     const d = r.result;
     d.createObjectStore('species', { keyPath: 'id' });
     d.createObjectStore('sightings', { keyPath: 'id', autoIncrement: true });
   };
   r.onsuccess = () => { r.result.onversionchange = () => { r.result.close(); dbp = null; }; res(r.result); };
-  r.onerror = () => rej(r.error);
+  r.onerror = () => { dbp = null; rej(r.error); };
 });
-async function st(name, mode, fn) {
+// Un enregistrement réussit en entier ou pas du tout (téléphone plein = onabort, pas onerror).
+async function st(names, mode, fn) {
   const d = await db();
   return new Promise((res, rej) => {
-    const t = d.transaction(name, mode);
-    const req = fn(t.objectStore(name));
+    const t = d.transaction(names, mode);
+    let req;
     t.oncomplete = () => res(req ? req.result : undefined);
-    t.onerror = () => rej(t.error);
+    t.onabort = t.onerror = () => rej(t.error || new Error('stockage'));
+    try { req = Array.isArray(names) ? fn(...names.map(n => t.objectStore(n))) : fn(t.objectStore(names)); }
+    catch (e) { try { t.abort(); } catch {} rej(e); }
   });
 }
+const both = fn => st(['species', 'sightings'], 'readwrite', fn);
 const all = n => st(n, 'readonly', s => s.getAll());
 const put = (n, v) => st(n, 'readwrite', s => s.put(v));
 const del = (n, k) => st(n, 'readwrite', s => s.delete(k));
 
-let SP = [], SI = [];
+let SP = [], SI = [], dbOk = false;
+// Enregistre une espèce, sauf si elle a été supprimée entre-temps (sinon elle reviendrait toute seule).
+const saveSp = s => SP.includes(s) ? put('species', s) : Promise.resolve();
 const urls = new Map();
 const thumbUrl = s => {
   if (!s || !s.thumb) return '';
@@ -83,8 +92,12 @@ const coverOf = id => { const l = spSightings(id), s = SP.find(x => x.id === id)
 const spThumb = id => thumbUrl(coverOf(id));
 
 async function load() {
-  try { [SP, SI] = await Promise.all([all('species'), all('sightings')]); }
-  catch (e) { toast("Impossible d'ouvrir le stockage du téléphone."); SP = []; SI = []; }
+  try { [SP, SI] = await Promise.all([all('species'), all('sightings')]); dbOk = true; }
+  catch (e) { toast("Impossible d'ouvrir ta collection. Ferme VivaDex puis rouvre-le."); SP = []; SI = []; dbOk = false; }
+  if (pend && pend.fresh && pend.rec) SI = SI.filter(s => s.id !== pend.rec.id);
+  // Photo dont l'espèce a disparu : elle redevient un mystère au lieu d'être invisible.
+  const ids = new Set(SP.map(s => s.id));
+  for (const s of SI) if (!s.pending && !ids.has(s.speciesId)) s.pending = true;
   for (const u of urls.values()) URL.revokeObjectURL(u);
   urls.clear();
   touch();
@@ -154,7 +167,7 @@ const BADGES = [
   { id: 'gold', n: 'Chanceux', d: '1 carte dorée', i: 'star', ok: () => SP.some(s => s.doree) },
   { id: 'bronze', n: 'Habitué', d: '1 carte Bronze', i: 'heart', ok: () => SP.some(s => spSightings(s.id).length >= 5) },
   { id: 'orcard', n: 'Carte en or', d: '1 carte Or (25 observations)', i: 'crown', ok: () => SP.some(s => spSightings(s.id).length >= 25) },
-  { id: 'reg', n: 'Expert du coin', d: '10 espèces de ta région', i: 'globe', ok: () => localFound().length >= 10 }
+  { id: 'reg', n: 'Expert du coin', d: '10 espèces de ta région', i: 'globe', ok: () => { if (LS.get('reg', false)) return true; const ok = localFound().length >= 10; if (ok) LS.set('reg', true); return ok; } }
 ];
 const badgeSvg = i => `<svg viewBox="0 0 36 36" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round" style="color:var(--leaf)">${ICON[i]}</svg>`;
 
@@ -429,7 +442,7 @@ function openSpecies(id) {
     const cv = e.target.closest('[data-cover]');
     if (cv && +cv.dataset.cover !== (cov && cov.id)) {
       s.cover = +cv.dataset.cover;
-      put('species', s).then(() => { openSpecies(s.id); refresh(); toast('Photo de la carte changée.'); })
+      saveSp(s).then(() => { openSpecies(s.id); refresh(); toast('Photo de la carte changée.'); })
         .catch(() => toast("Impossible d'enregistrer ce choix."));
     }
   };
@@ -445,7 +458,7 @@ Réponds UNIQUEMENT avec un objet JSON, en français : {${INFO_FIELDS}}` }]);
     s.stats = cleanStats(r.stats);
     if (!s.danger) s.danger = cleanDanger(r.danger);
     for (const k of ['taille', 'poids', 'longevite', 'origine', 'habitat', 'alimentation', 'uicn', 'description', 'anecdote']) if (!s[k] && r[k]) s[k] = String(r[k]);
-    await put('species', s);
+    await saveSp(s);
     if (b && b.isConnected) openSpecies(s.id);
     refresh();
     toast('Carte créée !', true);
@@ -467,7 +480,7 @@ async function loadWiki(s) {
       const url = j.content_urls?.mobile?.page || j.content_urls?.desktop?.page || '';
       if (!/^https:\/\//.test(url)) continue;
       s.wiki = { extract: j.extract, url };
-      put('species', s).catch(() => {});
+      saveSp(s).catch(() => {});
       return show(s.wiki);
     } catch { return; }
   }
@@ -480,13 +493,12 @@ function askDelete(sid, s) {
   $('#no').onclick = () => openSpecies(s.id);
   $('#yes').onclick = async () => {
     try {
-      await del('sightings', sid);
-      if (last) await del('species', s.id);
+      await both((sp, si) => { si.delete(sid); if (last) sp.delete(s.id); });
     } catch { return toast("Impossible de supprimer pour le moment."); }
     if (urls.has(sid)) { URL.revokeObjectURL(urls.get(sid)); urls.delete(sid); }
     SI = SI.filter(x => x.id !== sid);
     if (last) SP = SP.filter(x => x.id !== s.id);
-    else if (s.cover === sid) { delete s.cover; put('species', s).catch(() => {}); }
+    else if (s.cover === sid) { delete s.cover; saveSp(s).catch(() => {}); }
     touch(); refresh(); closeSheet(); toast('Observation supprimée.');
   };
 }
@@ -508,9 +520,9 @@ function renderProfile() {
   $('#badges').innerHTML = BADGES.map(g => `<div class="badge ${g.ok() ? '' : 'off'}">${badgeSvg(g.i)}<b>${g.n}</b>${g.d}</div>`).join('');
 }
 $('#savekey').onclick = () => {
-  LS.set('key', $('#key').value.trim());
+  const ok = LS.set('key', $('#key').value.trim());
   LS.set('model', $('#model').value.trim() || DEFAULT_MODEL);
-  toast('Clé enregistrée.');
+  toast(ok ? 'Clé enregistrée.' : "Impossible d'enregistrer la clé (stockage plein ou navigation privée).");
 };
 $('#testkey').onclick = async () => {
   LS.set('key', $('#key').value.trim());
@@ -627,15 +639,59 @@ $('#gallery').onclick = e => { e.preventDefault(); $('#gal').click(); };
 for (const id of ['#cam', '#gal']) $(id).onchange = e => { const f = e.target.files[0]; e.target.value = ''; if (f) capture(f, id === '#gal'); };
 
 let pend = null, capToken = null;
-// Fin d'une trouvaille en cours (annulée ou finie) : libère l'aperçu.
-const dropPend = p => { if (p && pend === p) { pend = null; URL.revokeObjectURL(p.preview); } };
+/* Une photo prise est enregistrée tout de suite (p.rec), avant même l'analyse : si l'appli se ferme
+   ou si l'analyse rate, elle reste en mystère. Seul un « Ne pas garder » l'efface. */
+function saveDraft(p) {
+  return (async () => {
+    await ready;
+    const s = { speciesId: null, pending: true, date: p.date, lat: null, lng: null, acc: null, photo: p.big, thumb: p.thumb };
+    s.id = await put('sightings', s);
+    p.rec = s;
+    p.posP.then(pos => {
+      if (!pos || p.gone || s.lat != null) return;
+      Object.assign(s, { lat: pos.lat, lng: pos.lng, acc: pos.acc });
+      put('sightings', s).then(() => { if (SI.includes(s)) refresh(); }).catch(() => {});
+    });
+  })().catch(() => {});
+}
+const endPend = p => { if (pend === p) pend = null; URL.revokeObjectURL(p.preview); };
+// Feuille fermée sans choisir : la photo est gardée en mystère.
+function dropPend(p) { if (p && pend === p) { endPend(p); if (p.fresh) adopt(p, 'Photo gardée en mystère dans ton VivaDex.'); } }
+async function adopt(p, msg) {
+  await p.saved;
+  if (!p.rec) await (p.saved = saveDraft(p));
+  if (!p.rec) return storageFail(p, () => adopt(p, msg));
+  p.fresh = false;
+  if (!SI.includes(p.rec)) SI.push(p.rec);
+  touch(); refresh(); toast(msg);
+}
+// « Ne pas garder » : efface vraiment la photo (sauf si c'était déjà un mystère).
+async function discard(p) {
+  if (!p) return;
+  endPend(p);
+  if (!p.fresh) return;
+  p.gone = true;
+  await p.saved;
+  if (p.rec) await del('sightings', p.rec.id).catch(() => {});
+}
+// Téléphone plein : on garde la photo à l'écran et on propose de la mettre dans les fichiers.
+function storageFail(p, retry) {
+  const url = URL.createObjectURL(p.big || p.thumb);
+  sheet(`<img class="hero" src="${url}" alt=""><h2 style="margin:14px 0 6px">Impossible d'enregistrer</h2>
+    <p>Le téléphone est sûrement plein. Libère de la place puis réessaie, ou garde la photo dans tes fichiers.</p>
+    <div class="row"><button class="btn" id="retry">Réessayer</button><a class="btn alt" id="dlphoto" href="${url}" download="vivadex-photo.jpg">Garder dans mes fichiers</a></div>`, () => {
+    if (pend === p) endPend(p);
+    if (p.rec && p.rec.pending && !SI.includes(p.rec)) { p.fresh = false; SI.push(p.rec); touch(); refresh(); }
+  }, [url]);
+  $('#retry').onclick = () => { closeSheet(); retry(); };
+}
 async function capture(file, fromGallery) {
   const tok = {};
   capToken = tok;
   sheet(`<div class="spin"></div><p style="text-align:center">Préparation de la photo…</p>`, () => { if (capToken === tok) capToken = null; });
   let imgs, exif = null;
   try { [imgs, exif] = await Promise.all([makeImages(file), fromGallery ? readExif(file) : null]); }
-  catch { if (capToken === tok) { capToken = null; closeSheet(); toast("Impossible de lire cette photo."); } return; }
+  catch { if (capToken === tok) { capToken = null; closeSheet(); toast("Impossible de lire cette photo. Essaie avec une autre."); } return; }
   if (capToken !== tok) return; // annulé pendant la préparation
   capToken = null;
   let date = Date.now(), posP;
@@ -644,7 +700,8 @@ async function capture(file, fromGallery) {
     // Vieille photo sans GPS : on ne met pas la position actuelle, elle serait fausse.
     posP = exif && exif.pos ? Promise.resolve(exif.pos) : Date.now() - date < 30 * 60 * 1000 ? getPos() : Promise.resolve(null);
   } else posP = getPos();
-  pend = { big: imgs.big, thumb: imgs.thumb, date, posP, preview: URL.createObjectURL(imgs.thumb) };
+  pend = { big: imgs.big, thumb: imgs.thumb, date, posP, preview: URL.createObjectURL(imgs.thumb), fresh: true, rec: null };
+  pend.saved = saveDraft(pend);
   if (!LS.get('key', '')) return noKey();
   if (!navigator.onLine) return keepMystery();
   identify();
@@ -654,23 +711,13 @@ async function capture(file, fromGallery) {
 async function keepMystery() {
   const p = pend;
   if (!p) return;
-  if (p.mysteryId) { dropPend(p); closeSheet(); return toast("Toujours pas de réseau. Le mystère t'attend dans le VivaDex."); }
-  sheet(`<div class="spin"></div><p style="text-align:center">Pas de réseau : je garde la photo…</p>`);
-  const pos = await p.posP;
-  try {
-    const s = { speciesId: null, pending: true, date: p.date, lat: pos ? pos.lat : null, lng: pos ? pos.lng : null, acc: pos ? pos.acc : null, photo: p.big, thumb: p.thumb };
-    s.id = await put('sightings', s);
-    SI.push(s);
-    touch();
-  } catch { closeSheet(); return toast("Impossible d'enregistrer (stockage plein ?)."); }
-  URL.revokeObjectURL(p.preview);
-  pend = null;
+  endPend(p);
   closeSheet();
-  refresh();
-  toast("Pas de réseau : photo gardée en mystère. Je l'identifierai dès que le réseau revient.");
+  if (!p.fresh) return toast("Toujours pas de réseau. Le mystère t'attend dans le VivaDex.");
+  await adopt(p, "Pas de réseau : photo gardée en mystère. Je l'identifierai dès que le réseau revient.");
 }
 function mysteryPend(s) {
-  return { big: s.photo, thumb: s.thumb, date: s.date, posP: Promise.resolve(s.lat != null ? { lat: s.lat, lng: s.lng, acc: s.acc } : null), preview: URL.createObjectURL(s.thumb), mysteryId: s.id };
+  return { big: s.photo, thumb: s.thumb, date: s.date, posP: Promise.resolve(s.lat != null ? { lat: s.lat, lng: s.lng, acc: s.acc } : null), preview: URL.createObjectURL(s.thumb), fresh: false, rec: s, saved: Promise.resolve() };
 }
 function openMystery(sid) {
   const s = SI.find(x => x.id === sid && x.pending);
@@ -702,17 +749,21 @@ async function autoResolve(manual) {
   if (manual) toast(`J'identifie ${list.length} mystère${list.length > 1 ? 's' : ''}…`);
   let solved = 0, left = 0;
   for (const s of list) {
+    // Supprimé, déjà identifié, ou ouvert à l'écran en ce moment : on n'y touche pas.
+    if (!SI.includes(s) || !s.pending || (pend && pend.rec === s)) continue;
     const p = mysteryPend(s);
     try {
       const r = await askGemini(p);
       URL.revokeObjectURL(p.preview);
       if (r && r.trouve && (+r.confiance || 0) >= 60) {
+        if (pend && pend.rec === s) continue;
         const info = await commit(r, p);
         if (info) { solved++; celebrate(info, false, 'Mystère résolu : '); }
       } else left++;
     } catch (e) {
       URL.revokeObjectURL(p.preview);
       if (manual) toast(e.message);
+      if (e.code === 'json') { left++; continue; } // une réponse ratée ne bloque pas les autres mystères
       break;
     }
   }
@@ -727,7 +778,7 @@ function noKey() {
     <h2 style="margin:14px 0 6px">Ajoute ta clé Gemini</h2>
     <p>Pour que VivaDex devine tout seul ce que tu as photographié, il faut une clé gratuite. Ça prend 2 minutes, c'est expliqué dans Profil.</p>
     <div class="row"><button class="btn sun" id="gokey">Ajouter ma clé</button><button class="btn alt" id="manual">Écrire le nom moi-même</button></div>`, () => dropPend(p));
-  $('#gokey').onclick = () => { const p = pend; closeSheet(); dropPend(p); nav('profil').then(() => setTimeout(() => $('#key').focus(), 200)); };
+  $('#gokey').onclick = () => { closeSheet(); nav('profil').then(() => setTimeout(() => $('#key').focus(), 200)); };
   $('#manual').onclick = manualForm;
 }
 function manualForm() {
@@ -736,9 +787,9 @@ function manualForm() {
     <label class="f" for="mn">Nom (ex : Renard roux, Berger allemand)</label><input class="i" id="mn">
     <label class="f" for="mc">Catégorie</label><select class="i" id="mc">${CATS.map(([c, n]) => `<option value="${c}">${n}</option>`).join('')}</select>
     <label class="f" for="mr">Rareté</label><select class="i" id="mr">${Object.entries(RAR).map(([k, v]) => `<option value="${k}">${v.n}</option>`).join('')}</select>
-    <div class="row"><button class="btn alt" id="mx">Annuler</button><button class="btn" id="mok">Ajouter</button></div>`, () => dropPend(p));
+    <div class="row"><button class="btn alt" id="mx">${noLabel(p)}</button><button class="btn" id="mok">Ajouter</button></div>`, () => dropPend(p));
   pend = p;
-  $('#mx').onclick = closeSheet;
+  $('#mx').onclick = () => refuse(p);
   $('#mok').onclick = () => {
     const nom = $('#mn').value.trim();
     if (!nom) return toast('Écris un nom.');
@@ -746,6 +797,8 @@ function manualForm() {
   };
 }
 
+const noLabel = p => p.fresh ? 'Ne pas garder' : 'Annuler';
+const refuse = p => { discard(p); closeSheet(); };
 async function identify(hint) {
   const p = pend;
   sheet(`<img class="hero" src="${p.preview}" alt=""><div class="spin"></div><p style="text-align:center"><b>VivaDex analyse ta photo…</b></p>`, () => dropPend(p));
@@ -790,15 +843,15 @@ function showResult(r) {
   if (!r || !r.trouve) {
     sheet(`<img class="hero" src="${p.preview}" alt=""><h2 style="margin:14px 0 6px">Je ne vois pas d'être vivant</h2>
       <p>${esc(r && r.raison || "Essaie une photo plus nette, avec l'animal ou la plante bien au centre.")}</p>
-      <div class="row"><button class="btn alt" id="cx">Fermer</button><button class="btn" id="fix">Je sais ce que c'est</button></div>`, () => dropPend(p));
+      <div class="row"><button class="btn alt" id="cx">${noLabel(p)}</button><button class="btn" id="fix">Je sais ce que c'est</button></div>`, () => dropPend(p));
     pend = p;
-    $('#cx').onclick = closeSheet;
+    $('#cx').onclick = () => refuse(p);
     $('#fix').onclick = () => correct(r);
     return;
   }
   if (!RAR[r.rarete]) r.rarete = 'commune';
   if (!CATN[r.categorie]) r.categorie = 'invertebre';
-  const known = SP.find(s => s.id === spId(r));
+  const known = findSp(r);
   const dg = cleanDanger(r.danger);
   sheet(`${dg ? dangerBox(dg) : ''}<img class="hero" src="${p.preview}" alt="">
     <div class="big">${known ? `Déjà dans ton VivaDex (vu ${spSightings(known.id).length} fois)` : 'Nouvelle espèce !'}</div>
@@ -808,11 +861,11 @@ function showResult(r) {
       <span class="sub">${esc(CATN[r.categorie])} · sûr à ${Math.round(+r.confiance || 0)} %</span></div>
     ${r.description ? `<p>${esc(r.description)}</p>` : ''}
     <div class="row"><button class="btn sun" id="ok">${known ? 'Ajouter cette observation (+10 XP)' : `Ajouter (+${RAR[r.rarete].xp} XP)`}</button></div>
-    <div class="row"><button class="btn alt" id="fix">Ce n'est pas ça</button><button class="btn alt" id="cx">Annuler</button></div>`, () => dropPend(p));
+    <div class="row"><button class="btn alt" id="fix">Ce n'est pas ça</button><button class="btn alt" id="cx">${noLabel(p)}</button></div>`, () => dropPend(p));
   pend = p;
   $('#ok').onclick = () => save(r);
   $('#fix').onclick = () => correct(r);
-  $('#cx').onclick = closeSheet;
+  $('#cx').onclick = () => refuse(p);
 }
 function correct(r) {
   const p = pend;
@@ -820,26 +873,37 @@ function correct(r) {
   sheet(`<h2 style="margin-bottom:6px">C'est quoi alors ?</h2>
     ${alts.length ? `<p class="note">Peut-être :</p><div class="chips" id="alts">${alts.map(a => `<button class="chip" data-a="${esc(a)}">${esc(a)}</button>`).join('')}</div>` : ''}
     <label class="f" for="hn">Ou écris le nom</label><input class="i" id="hn" placeholder="ex : Crocodile du Nil">
-    <div class="row"><button class="btn alt" id="cx">Annuler</button><button class="btn" id="go">Valider</button></div>`, () => dropPend(p));
+    <div class="row"><button class="btn alt" id="cx">${noLabel(p)}</button><button class="btn" id="go">Valider</button></div>`, () => dropPend(p));
   pend = p;
   const al = $('#alts');
   if (al) al.onclick = e => { const b = e.target.closest('[data-a]'); if (b) identify(b.dataset.a); };
   $('#go').onclick = () => { const v = $('#hn').value.trim(); if (v) identify(v); else toast('Écris un nom.'); };
-  $('#cx').onclick = closeSheet;
+  $('#cx').onclick = () => refuse(p);
 }
 
 const slug = s => String(s || '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
-const spId = r => slug(r.scientifique || r.nom) + (r.race ? '--' + slug(r.race) : '');
+const spId = r => (slug(r.scientifique) || slug(r.nom) || 'sp-' + [...String(r.nom)].map(c => c.codePointAt(0)).join('-')) + (r.race ? '--' + slug(r.race) : '');
+// Espèce déjà dans le dex ? Même identifiant, ou même nom quand l'une des deux a été écrite à la main (sans nom latin).
+function findSp(r) {
+  const id = spId(r), n = slug(r.nom), sc = slug(r.scientifique);
+  return SP.find(s => s.id === id) || (n && SP.find(s => slug(s.nom) === n && (!sc || sc === n || !slug(s.sci) || slug(s.sci) === n))) || null;
+}
 
 // Enregistre une trouvaille (nouvelle photo, ou mystère qu'on vient d'identifier).
+// Renvoie null si elle n'existe plus ou est déjà identifiée ; lève une erreur si le stockage refuse.
 async function commit(r, p) {
-  const pos = await p.posP;
+  await ready;
+  if (!dbOk) { await load(); if (!dbOk) throw new Error('stockage'); }
+  await p.saved;
+  // Position : on attend 5 s au plus. Si elle arrive après, saveDraft complète la fiche.
+  const gps = await Promise.race([p.posP, new Promise(x => setTimeout(() => x(null), 5000))]);
+  let s = p.rec;
+  if (p.gone || (s && (!s.pending || (!p.fresh && !SI.includes(s))))) return null;
   const beforeL = levelOf(xpTotal());
   const beforeB = new Set(BADGES.filter(b => b.ok()).map(b => b.id));
   const beforeLocal = new Set(localFound().map(it => it.nom));
-  const id = spId(r);
-  let sp = SP.find(s => s.id === id);
-  const isNew = !sp;
+  let sp = findSp(r);
+  const isNew = !sp, id = sp ? sp.id : spId(r);
   if (isNew) {
     sp = {
       id, num: SP.reduce((m, s) => Math.max(m, s.num), 0) + 1, nom: r.nom, sci: r.scientifique || '', race: r.race || '',
@@ -849,23 +913,22 @@ async function commit(r, p) {
       stats: cleanStats(r.stats), danger: cleanDanger(r.danger), doree: Math.random() < GOLD_CHANCE, firstSeen: p.date
     };
   }
-  let s = null;
-  if (p.mysteryId) {
-    s = SI.find(x => x.id === p.mysteryId);
-    if (!s) return null; // le mystère a été supprimé entre-temps : on ne le recrée pas
-  }
+  const neuf = !s;
+  if (neuf) s = { date: p.date, lat: null, lng: null, acc: null, photo: p.big, thumb: p.thumb };
+  if (gps && s.lat == null) Object.assign(s, { lat: gps.lat, lng: gps.lng, acc: gps.acc });
+  s.speciesId = id; delete s.pending;
   try {
-    if (isNew) await put('species', sp);
-    if (s) { await put('sightings', { ...s, speciesId: id, pending: undefined }); s.speciesId = id; delete s.pending; }
-    else {
-      s = { speciesId: id, date: p.date, lat: pos ? pos.lat : null, lng: pos ? pos.lng : null, acc: pos ? pos.acc : null, photo: p.big, thumb: p.thumb };
-      s.id = await put('sightings', s);
-      SI.push(s);
-    }
-    if (isNew) SP.push(sp);
-  } catch { toast("Impossible d'enregistrer (stockage plein ?)."); return null; }
+    // L'espèce et la photo sont écrites ensemble : jamais l'une sans l'autre.
+    const key = await both((a, b) => { if (isNew) a.put(sp); return b.put(s); });
+    if (neuf) s.id = key;
+  } catch (e) { s.speciesId = null; s.pending = true; throw e; }
+  if (neuf) p.rec = s;
+  p.fresh = false;
+  if (!SI.includes(s)) SI.push(s);
+  if (isNew) SP.push(sp);
   touch();
-  return { sp, isNew, pos, beforeL, beforeB, beforeLocal, count: spSightings(id).length };
+  const pos = s.lat != null ? { lat: s.lat, lng: s.lng, acc: s.acc } : null;
+  return { sp, isNew, pos, s, beforeL, beforeB, beforeLocal, count: spSightings(id).length };
 }
 function celebrate(info, navigate, prefix) {
   const { sp, isNew, pos, beforeL, beforeB, beforeLocal, count } = info;
@@ -888,13 +951,17 @@ function celebrate(info, navigate, prefix) {
 async function save(r) {
   const p = pend;
   if (!p) return;
+  if (p.saving) return;
+  p.saving = true;
   sheet(`<div class="spin"></div><p style="text-align:center">Enregistrement…</p>`);
-  const info = await commit(r, p);
-  URL.revokeObjectURL(p.preview);
-  pend = null;
+  let info, err = false;
+  try { info = await commit(r, p); } catch { err = true; }
+  p.saving = false;
+  if (err) return storageFail(p, () => { pend = p; save(r); });
+  endPend(p);
   closeSheet();
   refresh();
-  if (info) celebrate(info, true);
+  if (info) celebrate(info, true); else toast('Cette photo est déjà rangée.');
 }
 
 /* ---------- Gemini ---------- */
@@ -922,17 +989,18 @@ async function gemini(parts) {
     if (r.status >= 500) throw new Error('Gemini est surchargé. Réessaie dans quelques secondes.');
     throw new Error('Erreur Gemini : ' + (msg || r.status));
   }
+  const bad = () => Object.assign(new Error("Réponse de Gemini illisible. Réessaie."), { code: 'json' });
   let j;
-  try { j = await r.json(); } catch { throw new Error("Réponse de Gemini illisible. Réessaie."); }
+  try { j = await r.json(); } catch { throw bad(); }
   const txt = (j.candidates?.[0]?.content?.parts || []).filter(x => !x.thought).map(x => x.text || '').join('').replace(/^```(json)?|```$/g, '').trim();
-  try { return JSON.parse(txt); } catch { throw new Error("Réponse de Gemini illisible. Réessaie."); }
+  try { return JSON.parse(txt); } catch { throw bad(); }
 }
 
 /* ---------- Installation & démarrage ---------- */
 let installEvt = null;
 addEventListener('beforeinstallprompt', e => { e.preventDefault(); installEvt = e; $('#installpanel').classList.remove('hide'); });
 $('#installbtn').onclick = async () => { if (!installEvt) return; installEvt.prompt(); await installEvt.userChoice; installEvt = null; $('#installpanel').classList.add('hide'); };
-if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) navigator.serviceWorker.register('sw.js').catch(() => {});
+if (!TEST && 'serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) navigator.serviceWorker.register('sw.js').catch(() => {});
 
 function refresh() {
   drawPins();
@@ -941,6 +1009,15 @@ function refresh() {
 }
 
 initMap();
+const ready = load();
 route();
-load().then(() => { refresh(); fitAll(); setTimeout(() => autoResolve(false), 2000); });
+ready.then(() => { refresh(); fitAll(); if (!TEST) setTimeout(() => autoResolve(false), 2000); });
+if (TEST) {
+  document.title = 'VivaDex (test)';
+  window.__vd = {
+    get SP() { return SP; }, get SI() { return SI; }, get pend() { return pend; }, get map() { return map; }, get layer() { return layer; },
+    db, DB_NAME, LS, BADGES, ready, load, all, put, del, both, refresh, xpTotal, levelOf, mysteries, spSightings, spId, findSp, coverOf,
+    capture, autoResolve, openSpecies, openMystery, commit, mysteryPend, gemini, closeSheet, toast
+  };
+}
 }
