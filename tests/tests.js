@@ -4,7 +4,7 @@
 const T = [], test = (nom, fn) => T.push([nom, fn]);
 const W = ms => new Promise(r => setTimeout(r, ms));
 const ok = (v, m) => { if (!v) throw new Error(m || 'attendu vrai'); };
-const eq = (a, b, m) => { const x = JSON.stringify(a), y = JSON.stringify(b); if (x !== y) throw new Error(`${m || 'égalité'} : ${x} au lieu de ${y}`); };
+const eq = (a, b, m) => { const x = JSON.stringify(a), y = JSON.stringify(b); if (x !== y) throw new Error(`${m || 'égalité'} : ${x.slice(0, 300)} au lieu de ${y.slice(0, 300)}`); };
 const until = async (f, m, ms = 9000) => { const t = Date.now(); for (;;) { const v = await f(); if (v) return v; if (Date.now() - t > ms) throw new Error('trop long : ' + m); await W(20); } };
 
 /* ----- l'appli dans un cadre, avec fausse IA et faux GPS ----- */
@@ -154,6 +154,71 @@ test('mystères : l\'IA hésite, le mystère garde les 3 choix et n\'est pas ren
   await neuf(); reseau(false); await photo(); await until(() => V.mysteries().length === 1, 'mystère'); reseau(true); IA.rep = fiche({ confiance: 40 });
   await V.autoResolve(false); await V.autoResolve(false); eq(IA.appels.length, 1); V.openMystery(V.SI[0].id); eq(D.querySelectorAll('.choice').length, 3);
   tap('[data-choix="0"]'); await attendFeuille('#ok'); tap('#ok'); await until(() => V.SP.length === 1, 'ajout'); eq(V.mysteries().length, 0);
+});
+
+/* ===== Étape 3 : collection ===== */
+// Collection fictive écrite directement dans la base de test.
+async function fictive(nbSp, parSp, opt = {}) {
+  const cats = ['mammifere', 'oiseau', 'insecte', 'plante', 'poisson', 'champignon', 'reptile', 'arachnide'], rar = ['commune', 'peu-commune', 'rare', 'legendaire'];
+  const pics = []; for (const c of ['#a63', '#36a', '#3a6', '#a3a', '#aa3']) pics.push(await image(200 + pics.length * 8, 150, c));
+  const sp = [], si = []; let k = 0;
+  for (let i = 0; i < nbSp; i++) {
+    const nom = (opt.nom || 'Espèce') + ' ' + i;
+    sp.push({ id: nom.toLowerCase().replace(/[^a-z0-9]+/g, '-'), num: i + 1, nom, sci: 'Fictus ' + nom, race: '', cat: cats[i % cats.length], domestique: false, rarete: rar[i % 4], stats: [{ nom: 'Force', valeur: i % 100 }], danger: null, doree: i % 9 === 0, description: 'Accents é à ç « ok »', firstSeen: 1.7e12 + i });
+    for (let j = 0; j < parSp; j++) { k++; si.push({ speciesId: sp[i].id, date: (opt.t0 || 1.75e12) + k * (opt.pas || 61000), lat: (opt.lat || 48.85) + Math.sin(k * 7.3) * (opt.ecart || .2), lng: (opt.lng || 2.35) + Math.cos(k * 3.1) * (opt.ecart || .2), acc: 9, photo: pics[k % 5], thumb: pics[(k + 1) % 5] }); }
+  }
+  if (opt.mystere) si.push({ speciesId: null, pending: true, date: 1.76e12, lat: null, lng: null, acc: null, photo: pics[0], thumb: pics[1] });
+  await V.both((a, b) => { sp.forEach(x => a.put(x)); si.forEach(x => b.put(x)); });
+  await V.load();
+  const s0 = V.SP[0]; s0.cover = V.spSightings(s0.id).at(-1).id; await V.put('species', s0); await V.load(); V.refresh();
+}
+const hash = async b => b ? [...new Uint8Array(await crypto.subtle.digest('SHA-1', await b.arrayBuffer()))].map(x => x.toString(16)).join('') : null;
+// Empreinte complète de la collection (sans les numéros internes, qui peuvent changer).
+async function empreinte() {
+  const b = await base(), par = new Map(b.si.map(s => [s.id, s]));
+  return { xp: V.xpTotal(), badges: V.BADGES.filter(x => x.ok()).map(x => x.id),
+    sp: b.sp.sort((x, y) => x.num - y.num).map(s => [s.id, s.num, s.nom, s.sci, s.cat, s.rarete, s.doree, s.description, s.stats, s.firstSeen, s.cover ? par.get(s.cover).date : null]),
+    si: await Promise.all(b.si.sort((x, y) => x.date - y.date).map(async s => [s.speciesId, !!s.pending, s.date, s.lat, s.lng, s.acc, await hash(s.photo), await hash(s.thumb)])) };
+}
+const fichier = b => new F.File([b], 's.json', { type: 'application/json' });
+test('sauvegarde : export, effacement, import : tout est identique', async () => {
+  await neuf(); await fictive(12, 3, { mystere: true }); V.LS.set('reg', true); const avant = await empreinte(), blob = await V.buildBackup(), t = await blob.text();
+  ok(!t.includes('CLE-DE-TEST'), 'la clé est dans le fichier !'); const j = JSON.parse(t); eq([j.xp, j.badges, j.sightings.length], [avant.xp, avant.badges, 37]); ok(j.sightings[0].photo.startsWith('data:image/jpeg')); eq(j.sightings[0].lat != null, true);
+  await vider(); await V.load(); V.refresh(); eq(V.SP.length, 0); await V.applyImport(await V.planImport(fichier(blob)), false); eq(await empreinte(), avant);
+  await V.applyImport(await V.planImport(fichier(blob)), false); eq(await empreinte(), avant, 'réimport sans doublon');
+});
+test('sauvegarde : l\'ancien format est toujours lisible', async () => {
+  await neuf(); await fictive(3, 2); const avant = await empreinte(), j = JSON.parse(await (await V.buildBackup()).text()); await vider(); await V.load();
+  await V.applyImport(await V.planImport(fichier(JSON.stringify({ app: 'vivadex', v: 1, species: j.species, sightings: j.sightings }))), false); eq(await empreinte(), avant);
+});
+test('sauvegarde : fusionner garde tout et n\'écrase rien', async () => {
+  await neuf(); await fictive(4, 2, { nom: 'Ancien' }); const blob = await V.buildBackup(); await vider(); await V.load(); await fictive(3, 2, { nom: 'Nouveau', t0: 1.78e12 }); const moi = await empreinte();
+  await V.applyImport(await V.planImport(fichier(blob)), false); const f = await empreinte(); eq([f.sp.length, f.si.length], [7, 14]); eq(f.sp.slice(0, 3), moi.sp); for (const s of moi.si) ok(f.si.some(x => JSON.stringify(x) === JSON.stringify(s)), 'photo perdue');
+  eq(new Set(f.sp.map(s => s[1])).size, 7, 'numéros uniques');
+});
+test('sauvegarde : le résumé s\'affiche, remplacer demande confirmation', async () => {
+  await neuf(); await fictive(4, 2, { nom: 'Ancien' }); const but = await empreinte(), blob = await V.buildBackup(); await vider(); await V.load(); await fictive(3, 2, { nom: 'Nouveau', t0: 1.78e12 });
+  const dt = new F.DataTransfer(); dt.items.add(fichier(blob)); const i = q('#importfile'); i.files = dt.files; i.dispatchEvent(new F.Event('change'));
+  await attendFeuille('#ireplace'); ok(txt('#sheetbody').includes('4 espèces')); tap('#ireplace'); ok(q('#iexp') && V.SP.length === 3); tap('#iyes'); await until(() => V.SP.length === 4, 'remplacement'); await W(100); eq(await empreinte(), but);
+});
+test('sauvegarde : import interrompu, la collection d\'avant est intacte', async () => {
+  await neuf(); await fictive(4, 2, { nom: 'Ancien' }); const blob = await V.buildBackup(); await vider(); await V.load(); await fictive(3, 2, { nom: 'Nouveau', t0: 1.78e12 }); const moi = await empreinte(), plan = await V.planImport(fichier(blob));
+  const P = F.IDBObjectStore.prototype, vrai = P.put; let n = 0; P.put = function (v) { if (++n > 5) throw new F.DOMException('plein', 'QuotaExceededError'); return vrai.call(this, v); };
+  await V.applyImport(plan, true); P.put = vrai; eq(await empreinte(), moi);
+  await V.put('species', { id: '__import', lot: 'x' }); await V.put('sightings', { speciesId: null, date: 1, lot: 'x' }); await ouvrir(); eq(await empreinte(), moi, 'coupure brutale');
+});
+test('sauvegarde : mauvais fichiers refusés sans rien changer', async () => {
+  await neuf(); await fictive(2, 2); const moi = await empreinte(), t = await (await V.buildBackup()).text();
+  for (const x of ['', 'bonjour', '{}', '[]', '{"app":"autre","species":[],"sightings":[]}', t.slice(0, t.length * .6), t.slice(0, -3), '{"app":"vivadex","v":9,"species":[],"sightings":[\n]}']) { let err = null; try { await V.planImport(fichier(x)); } catch (e) { err = e; } ok(err && err.fichier, 'accepté à tort : ' + x.slice(0, 30)); }
+  const j = JSON.parse(t); j.sightings[0].thumb = 'data:text/html,<b>'; j.sightings[0].photo = null; j.sightings[1].lat = 999; j.species[0].nom = '<img src=x onerror=1>'; const p = await V.planImport(fichier(JSON.stringify(j))); eq(p.bad, 1); eq(await empreinte(), moi);
+});
+test('rappel : après 10 trouvailles, après 14 jours, et « plus tard »', async () => {
+  await neuf(); await fictive(3, 3); eq(V.exportDue().due, false); await fictive(1, 1, { nom: 'Dix', t0: 1.79e12 }); eq(V.exportDue().due, true); ok(q('.notice [data-pause]')); tap('.notice [data-pause]'); eq(V.exportDue().due, false);
+  V.LS.set('pause', 0); const max = Math.max(...V.SI.map(s => s.id)); V.LS.set('exp', { date: Date.now() - 15 * 864e5, max }); eq(V.exportDue().due, false, 'rien de neuf'); V.LS.set('exp', { date: Date.now() - 15 * 864e5, max: max - 1 }); eq(V.exportDue().due, true); V.LS.set('exp', { date: Date.now() - 13 * 864e5, max: max - 1 }); eq(V.exportDue().due, false);
+});
+test('stockage : demande de protection et alerte presque plein', async () => {
+  await neuf(); let demande = 0; const s = F.navigator.storage; Object.defineProperty(s, 'persisted', { value: async () => false }); Object.defineProperty(s, 'persist', { value: async () => { demande++; return true; } }); Object.defineProperty(s, 'estimate', { value: async () => ({ usage: 900e6, quota: 1000e6 }), configurable: true });
+  await trouver(); await until(() => q('.notice.bad'), 'alerte'); eq(demande, 1); Object.defineProperty(s, 'estimate', { value: async () => ({ usage: 50e6, quota: 20e9 }), configurable: true }); await V.checkSpace(); ok(!q('.notice.bad'));
 });
 
 /* ----- lancement ----- */

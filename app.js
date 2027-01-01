@@ -109,6 +109,13 @@ async function load() {
   try { [SP, SI] = await Promise.all([all('species'), all('sightings')]); dbOk = true; }
   catch (e) { toast("Impossible d'ouvrir ta collection. Ferme VivaDex puis rouvre-le."); SP = []; SI = []; dbOk = false; }
   if (pend && pend.fresh && pend.rec) SI = SI.filter(s => s.id !== pend.rec.id);
+  // Import interrompu : on retire ce qui avait été copié, la collection d'avant est intacte.
+  const mk = SP.find(s => s.id === '__import');
+  if (mk) {
+    const trop = SI.filter(s => s.lot === mk.lot).map(s => s.id);
+    SP = SP.filter(s => s !== mk); SI = SI.filter(s => s.lot !== mk.lot);
+    await both((a, b) => { trop.forEach(i => b.delete(i)); return a.delete('__import'); }).catch(() => {});
+  }
   // Photo dont l'espèce a disparu : elle redevient un mystère au lieu d'être invisible.
   const ids = new Set(SP.map(s => s.id));
   for (const s of SI) if (!s.pending && !ids.has(s.speciesId)) s.pending = true;
@@ -375,6 +382,10 @@ function openTodo(it) {
     <div class="row"><button class="btn wide alt" id="closeS">Fermer</button></div>`);
   $('#closeS').onclick = closeSheet;
 }
+const cleanLocal = l => l.filter(x => x && x.nom).slice(0, 60).map(x => ({
+  nom: String(x.nom).slice(0, 60), scientifique: String(x.scientifique || '').slice(0, 80),
+  categorie: CATN[x.categorie] ? x.categorie : 'invertebre', rarete: RAR[x.rarete] ? x.rarete : 'commune', indice: String(x.indice || '').slice(0, 200)
+}));
 let localBusy = false;
 async function makeLocal() {
   if (localBusy) return;
@@ -388,10 +399,7 @@ async function makeLocal() {
   try {
     const r = await gemini([{ text: `Tu es un naturaliste expert. Liste 40 êtres vivants sauvages qu'un promeneur peut réellement croiser autour de la latitude ${pos.lat.toFixed(2)}, longitude ${pos.lng.toFixed(2)} (dans un rayon d'environ 20 km), en tenant compte des milieux du coin (ville, campagne, forêt, mer, montagne…). Environ 12 oiseaux, 8 mammifères, 8 insectes ou araignées, 3 reptiles ou amphibiens, 7 plantes et 2 champignons. Mélange surtout des espèces communes avec quelques plus rares. Pas d'animaux domestiques.
 Réponds UNIQUEMENT avec un objet JSON, en français : {"region": "nom court de la région ou de la ville", "especes": [{"nom": "nom commun français", "scientifique": "nom latin", "categorie": "exactement une valeur parmi : mammifere, oiseau, reptile, amphibien, poisson, insecte, arachnide, invertebre, plante, champignon", "rarete": "exactement une valeur parmi : commune, peu-commune, rare, legendaire", "indice": "où et quand le chercher, 1 phrase"}]}` }]);
-    const especes = (Array.isArray(r.especes) ? r.especes : []).filter(x => x && x.nom).slice(0, 60).map(x => ({
-      nom: String(x.nom).slice(0, 60), scientifique: String(x.scientifique || '').slice(0, 80),
-      categorie: CATN[x.categorie] ? x.categorie : 'invertebre', rarete: RAR[x.rarete] ? x.rarete : 'commune', indice: String(x.indice || '').slice(0, 200)
-    }));
+    const especes = cleanLocal(Array.isArray(r.especes) ? r.especes : []);
     if (!especes.length) throw new Error("La liste est vide. Réessaie.");
     LS.set('local', { region: String(r.region || '').slice(0, 60), lat: pos.lat, lng: pos.lng, date: Date.now(), especes });
     catFilter = '__todo';
@@ -549,42 +557,268 @@ $('#testkey').onclick = async () => {
 };
 
 /* ---------- Sauvegarde ---------- */
-const blobToData = b => new Promise(r => { const f = new FileReader(); f.onload = () => r(f.result); f.readAsDataURL(b); });
-$('#export').onclick = async () => {
-  if (!SI.length) return toast('Rien à sauvegarder pour le moment.');
-  toast('Préparation de la sauvegarde…');
-  const sightings = [];
-  for (const s of SI) sightings.push({ ...s, photo: s.photo ? await blobToData(s.photo) : null, thumb: s.thumb ? await blobToData(s.thumb) : null });
-  const blob = new Blob([JSON.stringify({ app: 'vivadex', v: 1, species: SP, sightings })], { type: 'application/json' });
-  const d = new Date(), name = `vivadex-sauvegarde-${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}.json`;
-  const file = new File([blob], name, { type: 'application/json' });
-  if (navigator.canShare && navigator.canShare({ files: [file] })) {
-    try { await navigator.share({ files: [file], title: 'Sauvegarde VivaDex' }); return; } catch (e) { if (e.name === 'AbortError') return; }
+const DAY = 86400000;
+const plur = (n, mot) => `${n} ${mot}${n > 1 ? 's' : ''}`;
+const blobToData = b => new Promise((r, j) => { const f = new FileReader(); f.onload = () => r(f.result); f.onerror = () => j(f.error); f.readAsDataURL(b); });
+// Le fichier est un JSON normal, avec une trouvaille par ligne : on peut le lire petit à petit, même s'il est énorme.
+// La clé Gemini n'y est jamais : seuls les champs listés ici sont écrits.
+async function buildBackup() {
+  const si = SI.slice();
+  const head = { app: 'vivadex', v: 2, date: Date.now(), xp: xpTotal(), niveau: levelOf(xpTotal()), badges: BADGES.filter(b => b.ok()).map(b => b.id), reg: LS.get('reg', false), local: localData(), species: SP };
+  const parts = [JSON.stringify(head).slice(0, -1) + ',"sightings":[\n'];
+  for (let i = 0; i < si.length; i++) {
+    const { lot, ...s } = si[i];
+    parts.push(new Blob([JSON.stringify({ ...s, photo: s.photo ? await blobToData(s.photo) : null, thumb: s.thumb ? await blobToData(s.thumb) : null }) + (i < si.length - 1 ? ',\n' : '\n')]));
   }
-  const a = document.createElement('a');
-  a.href = URL.createObjectURL(blob); a.download = name; a.click();
-  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+  parts.push(']}');
+  return new Blob(parts, { type: 'application/json' });
+}
+const maxId = () => SI.reduce((m, s) => Math.max(m, s.id), 0);
+let exporting = false;
+async function doExport() {
+  if (!SI.length) return toast('Rien à sauvegarder pour le moment.');
+  if (exporting) return;
+  exporting = true;
+  toast('Préparation de la sauvegarde…');
+  const top = maxId();
+  try {
+    const blob = await buildBackup();
+    const d = new Date(), name = `vivadex-sauvegarde-${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}.json`;
+    const file = new File([blob], name, { type: 'application/json' });
+    let done = false;
+    if (navigator.canShare && navigator.canShare({ files: [file] })) {
+      try { await navigator.share({ files: [file], title: 'Sauvegarde VivaDex' }); done = true; } catch (e) { if (e.name === 'AbortError') return; }
+    }
+    if (!done) {
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob); a.download = name; a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+    }
+    LS.set('exp', { date: Date.now(), max: top });
+    toast(`Sauvegarde créée : ${name}`, true);
+    refresh();
+  } catch { toast("La sauvegarde a raté. Libère de la place puis réessaie."); }
+  finally { exporting = false; }
+}
+$('#export').onclick = doExport;
+
+/* Rappel : 10 nouvelles trouvailles, ou 14 jours avec au moins une nouvelle. */
+function exportDue() {
+  const e = LS.get('exp', null) || { date: LS.get('debut', Date.now()), max: 0 };
+  const neuves = SI.filter(s => s.id > e.max).length, jours = Math.floor((Date.now() - e.date) / DAY);
+  return { neuves, jours, due: (neuves >= 10 || (neuves > 0 && jours >= 14)) && Date.now() > LS.get('pause', 0) };
+}
+/* Place restante et protection du stockage par le navigateur. */
+let space = { used: 0, quota: 0, low: false, safe: false };
+async function checkSpace(ask) {
+  const st = navigator.storage;
+  if (!st) return;
+  try {
+    if (st.persisted) space.safe = await st.persisted();
+    if (ask && !space.safe && st.persist) space.safe = await st.persist();
+    const e = await st.estimate();
+    space.used = e.usage || 0; space.quota = e.quota || 0;
+    space.low = space.quota > 0 && (space.used / space.quota > .85 || space.quota - space.used < 100 * 1048576);
+  } catch {}
+  renderNotices();
+}
+function renderNotices() {
+  const x = exportDue();
+  const html = (space.low ? `<div class="notice bad"><b>Ton téléphone est presque plein</b><p>De nouvelles photos risquent de ne plus pouvoir s'enregistrer. Exporte ta collection, puis libère de la place.</p><div class="row"><button class="btn" data-exp>Exporter</button></div></div>` : '') +
+    (x.due ? `<div class="notice"><b>Pense à sauvegarder ta collection</b><p>${plur(x.neuves, 'trouvaille')} depuis ta dernière sauvegarde${x.jours >= 1 ? `, il y a ${plur(x.jours, 'jour')}` : ''}.</p><div class="row"><button class="btn" data-exp>Exporter</button><button class="btn alt" data-pause>Plus tard</button></div></div>` : '');
+  for (const b of document.querySelectorAll('.notices')) b.innerHTML = html;
+  const e = LS.get('exp', null), mo = n => n >= 1e9 ? (n / 1e9).toFixed(1).replace('.', ',') + ' Go' : Math.max(1, Math.round(n / 1e6)) + ' Mo';
+  $('#saveinfo').textContent = `${e ? 'Dernière sauvegarde : ' + new Date(e.date).toLocaleDateString('fr-FR', { day: 'numeric', month: 'long', year: 'numeric' }) + '.' : 'Aucune sauvegarde pour le moment.'}${space.quota ? ` Place utilisée : ${mo(space.used)}.` : ''} ${space.safe ? 'Stockage protégé par le téléphone.' : "Stockage pas encore protégé : installe VivaDex sur l'écran d'accueil pour aider."}`;
+}
+for (const b of document.querySelectorAll('.notices')) b.onclick = e => {
+  if (e.target.closest('[data-exp]')) doExport();
+  if (e.target.closest('[data-pause]')) { LS.set('pause', Date.now() + 2 * DAY); renderNotices(); }
 };
+
+/* ----- Import ----- */
+const badFile = m => Object.assign(new Error(m), { fichier: true });
+async function* fileLines(file) {
+  const rd = file.stream().getReader(), dec = new TextDecoder();
+  let buf = [];
+  for (;;) {
+    const { done, value } = await rd.read();
+    const t = done ? dec.decode() : dec.decode(value, { stream: true });
+    const l = t.split('\n');
+    buf.push(l[0]);
+    for (let i = 1; i < l.length; i++) { yield buf.join(''); buf = [l[i]]; }
+    if (done) { const r = buf.join(''); if (r) yield r; return; }
+  }
+}
+// Lit la sauvegarde et appelle each() pour chaque trouvaille. Renvoie l'en-tête.
+async function readBackup(file, each) {
+  let head = null, end = false;
+  const parse = t => { try { return JSON.parse(t); } catch { throw badFile('Ce fichier est abîmé ou incomplet.'); } };
+  const check = h => {
+    if (!h || h.app !== 'vivadex' || !Array.isArray(h.species)) throw badFile("Ce fichier n'est pas une sauvegarde VivaDex.");
+    if (+h.v > 2) throw badFile("Cette sauvegarde vient d'une version plus récente. Mets VivaDex à jour.");
+    return h;
+  };
+  for await (const line of fileLines(file)) {
+    if (!head) {
+      if (!line.trimEnd().endsWith('"sightings":[')) break; // ancien format
+      head = check(parse(line + ']}'));
+    } else if (line.trim() === ']}') end = true;
+    else if (line.trim()) await each(parse(line.trim().replace(/,$/, '')));
+  }
+  if (head) { if (!end) throw badFile('Ce fichier est incomplet : il a sûrement été coupé pendant la copie.'); return head; }
+  let d; try { d = JSON.parse(await file.text()); } catch { throw badFile("Ce fichier n'est pas une sauvegarde VivaDex."); }
+  check(d);
+  if (!Array.isArray(d.sightings)) throw badFile("Ce fichier n'est pas une sauvegarde VivaDex.");
+  for (const s of d.sightings) await each(s);
+  return d;
+}
+const IMG = /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/]+=*$/;
+const dataSize = u => { const n = u.length - u.indexOf(',') - 1; return n / 4 * 3 - (u.endsWith('==') ? 2 : u.endsWith('=') ? 1 : 0); };
+const str = (v, n = 120) => typeof v === 'string' || typeof v === 'number' ? String(v).trim().slice(0, n) : '';
+// Trouvaille lue dans un fichier : vérifiée champ par champ (null si inutilisable).
+function cleanSighting(s) {
+  if (!s || typeof s !== 'object' || !Number.isFinite(s.date)) return null;
+  const photo = typeof s.photo === 'string' && IMG.test(s.photo) ? s.photo : null, thumb = typeof s.thumb === 'string' && IMG.test(s.thumb) ? s.thumb : photo;
+  if (!thumb) return null;
+  const geo = Number.isFinite(s.lat) && Number.isFinite(s.lng) && Math.abs(s.lat) <= 90 && Math.abs(s.lng) <= 180;
+  const o = { speciesId: str(s.speciesId, 200) || null, date: s.date, lat: geo ? s.lat : null, lng: geo ? s.lng : null, acc: geo && Number.isFinite(s.acc) ? s.acc : null, photo, thumb };
+  if (geo && s.manuel) o.manuel = true;
+  if (s.pending || !o.speciesId) {
+    o.pending = true; o.speciesId = null;
+    if (s.note) o.note = str(s.note, 200);
+    if (Array.isArray(s.choix)) o.choix = s.choix.slice(0, 3).map(c => ({ nom: str(c && c.nom, 80), scientifique: str(c && c.scientifique, 80), categorie: CATN[c && c.categorie] ? c.categorie : 'invertebre', confiance: Math.max(0, Math.min(100, +(c && c.confiance) || 0)) })).filter(c => c.nom);
+  }
+  return o;
+}
+function cleanSpecies(s) {
+  if (!s || typeof s.id !== 'string' || !s.id || s.id.startsWith('__') || !str(s.nom)) return null;
+  const o = { id: s.id.slice(0, 200), num: Math.max(1, Math.round(+s.num) || 1), nom: str(s.nom), sci: str(s.sci), race: str(s.race), cat: CATN[s.cat] ? s.cat : 'invertebre', domestique: !!s.domestique, rarete: RAR[s.rarete] ? s.rarete : 'commune' };
+  for (const k of INFO_KEYS) o[k] = str(s[k], 2000);
+  o.stats = cleanStats(s.stats); o.danger = cleanDanger(s.danger); o.doree = !!s.doree;
+  if (Number.isFinite(s.firstSeen)) o.firstSeen = s.firstSeen;
+  if (Number.isFinite(s.cover)) o.cover = s.cover;
+  if (s.wiki && /^https:\/\//.test(s.wiki.url || '') && s.wiki.extract) o.wiki = { extract: str(s.wiki.extract, 5000), url: str(s.wiki.url, 500) };
+  return o;
+}
+// Deux trouvailles sont la même si elles ont la même date (à la milliseconde) et la même miniature.
+const keyOf = (date, size) => date + '|' + size;
+async function planImport(file) {
+  const plan = { file, items: [], bad: 0, seen: new Set() };
+  const head = await readBackup(file, raw => {
+    const s = cleanSighting(raw);
+    if (!s) { plan.bad++; return; }
+    const key = keyOf(s.date, dataSize(s.thumb));
+    if (plan.seen.has(key)) return;
+    plan.seen.add(key);
+    plan.items.push({ key, speciesId: s.speciesId, pending: !!s.pending });
+  });
+  plan.head = head;
+  plan.species = new Map(head.species.map(cleanSpecies).filter(Boolean).map(s => [s.id, s]));
+  for (const i of plan.items) if (!i.pending && !plan.species.has(i.speciesId)) i.pending = true;
+  if (!plan.items.length) throw badFile('Cette sauvegarde est vide.');
+  const mine = new Map(SI.map(s => [keyOf(s.date, s.thumb ? s.thumb.size : 0), s]));
+  plan.dup = plan.items.filter(i => mine.has(i.key)).length;
+  plan.mine = mine;
+  return plan;
+}
+let importing = false;
 $('#importbtn').onclick = () => $('#importfile').click();
 $('#importfile').onchange = async e => {
   const f = e.target.files[0]; e.target.value = '';
-  if (!f) return;
-  try {
-    const data = JSON.parse(await f.text());
-    if (data.app !== 'vivadex' || !Array.isArray(data.species) || !Array.isArray(data.sightings)) throw new Error();
-    toast('Import en cours…');
-    const toBlob = u => typeof u === 'string' && u.startsWith('data:image/') ? fetch(u).then(r => r.blob()) : null;
-    for (const s of data.species) if (s && typeof s.id === 'string') await put('species', s);
-    for (const s of data.sightings) {
-      if (!s || typeof s !== 'object') continue;
-      s.photo = await toBlob(s.photo);
-      s.thumb = await toBlob(s.thumb);
-      if (!s.thumb) continue;
-      await put('sightings', s);
-    }
-    await load(); refresh(); fitAll(); toast(`Sauvegarde importée : ${data.species.length} espèces.`, true);
-  } catch { toast("Ce fichier n'est pas une sauvegarde VivaDex valide."); }
+  if (!f || importing) return;
+  sheet(`<div class="spin"></div><p style="text-align:center">Je vérifie le fichier…</p>`);
+  try { await ready; showImport(await planImport(f)); }
+  catch (er) { closeSheet(); toast(er.fichier ? er.message + " Rien n'a été changé." : "Impossible de lire ce fichier. Rien n'a été changé."); }
 };
+function showImport(plan) {
+  const real = plan.items.filter(i => !i.pending).length, mys = plan.items.length - real, or = [...plan.species.values()].filter(s => s.doree).length, n = plan.items.length - plan.dup;
+  const xp = [...plan.species.values()].reduce((t, s) => t + RAR[s.rarete].xp * (s.doree ? 2 : 1), 0) + 10 * Math.max(0, real - plan.species.size);
+  sheet(`<h2>Importer une sauvegarde</h2>
+    <div class="facts"><div class="fact w"><span>Date de la sauvegarde</span>${plan.head.date ? esc(fmtDate(+plan.head.date)) : 'Ancienne version, date inconnue'}</div>
+      <div class="fact"><span>Dans le fichier</span>${plur(plan.species.size, 'espèce')}<br>${plur(real, 'trouvaille')}${mys ? '<br>' + plur(mys, 'mystère') : ''}${or ? '<br>' + plur(or, 'carte dorée').replace('carte dorées', 'cartes dorées') : ''}<br>${xp} XP · niveau ${levelOf(xp)}${Array.isArray(plan.head.badges) ? '<br>' + plur(plan.head.badges.length, 'badge') : ''}</div>
+      <div class="fact"><span>Sur ce téléphone</span>${plur(SP.length, 'espèce')}<br>${plur(realSI().length, 'trouvaille')}${mysteries().length ? '<br>' + plur(mysteries().length, 'mystère') : ''}<br>${xpTotal()} XP · niveau ${levelOf(xpTotal())}</div></div>
+    ${plan.bad ? `<p class="danger d-attention">${plur(plan.bad, 'trouvaille')} du fichier ${plan.bad > 1 ? 'sont abîmées et seront ignorées' : 'est abîmée et sera ignorée'}.</p>` : ''}
+    ${SI.length ? `<p><b>Fusionner</b> ajoute ${plur(n, 'trouvaille')}${plan.dup ? ` (${plan.dup} déjà là, pas de doublon)` : ''} et garde tout ce que tu as.<br><b>Remplacer</b> efface ta collection actuelle et met celle du fichier.</p>` : ''}
+    <div class="row"><button class="btn sun wide" id="imerge">${SI.length ? 'Fusionner' : 'Importer'}</button></div>
+    <div class="row">${SI.length ? '<button class="btn alt" id="ireplace">Remplacer…</button>' : ''}<button class="btn alt" id="icancel">Annuler</button></div>`);
+  $('#icancel').onclick = closeSheet;
+  $('#imerge').onclick = () => applyImport(plan, false);
+  if ($('#ireplace')) $('#ireplace').onclick = () => {
+    sheet(`<h2>Remplacer ta collection ?</h2><p>${plur(SP.length, 'espèce')} et ${plur(SI.length, 'photo')} de ce téléphone seront effacées définitivement, puis remplacées par celles du fichier.</p>
+      <div class="row"><button class="btn sun wide" id="iexp">Exporter d'abord ma collection</button></div>
+      <div class="row"><button class="btn alt" id="iback">Retour</button><button class="btn" style="background:#b3261e" id="iyes">Tout remplacer</button></div>`);
+    $('#iexp').onclick = doExport; $('#iback').onclick = () => showImport(plan); $('#iyes').onclick = () => applyImport(plan, true);
+  };
+}
+/* Import sans risque : les nouvelles photos sont d'abord copiées à côté (marquées « lot »), puis tout bascule
+   en une seule opération. Si ça coupe avant, load() retire la copie et ta collection n'a pas bougé. */
+async function applyImport(plan, replace) {
+  if (importing) return;
+  importing = true;
+  const lot = Date.now() + '-' + Math.random().toString(36).slice(2), total = plan.items.length;
+  sheet(`<div class="spin"></div><p style="text-align:center" id="iprog">Import en cours…</p><p class="note" style="text-align:center">Garde VivaDex ouvert.</p>`);
+  try {
+    const oldIds = SI.map(s => s.id), newId = new Map(), spMap = new Map(), ups = [], used = new Set(), seen = new Set();
+    for (const [id, s] of plan.species) { const e = replace ? null : SP.find(x => x.id === id) || findSp({ nom: s.nom, scientifique: s.sci, race: s.race }); spMap.set(id, e ? e.id : id); }
+    await put('species', { id: '__import', lot });
+    let n = 0;
+    await readBackup(plan.file, async raw => {
+      const s = cleanSighting(raw);
+      if (!s) return;
+      const key = keyOf(s.date, dataSize(s.thumb));
+      if (seen.has(key)) return;
+      seen.add(key);
+      if (s.speciesId && !plan.species.has(s.speciesId)) { s.pending = true; s.speciesId = null; }
+      const src = s.speciesId;
+      if (src) s.speciesId = spMap.get(src);
+      const mine = replace ? null : plan.mine.get(key);
+      if (mine) {
+        newId.set(raw.id, mine.id);
+        if (mine.pending && !s.pending) { ups.push({ ...mine, speciesId: s.speciesId, pending: undefined, choix: undefined, note: undefined }); used.add(src); }
+        return;
+      }
+      if (src) used.add(src);
+      const same = s.photo === s.thumb;
+      s.thumb = await (await fetch(s.thumb)).blob();
+      s.photo = same ? s.thumb : s.photo ? await (await fetch(s.photo)).blob() : null;
+      newId.set(raw.id, await put('sightings', { ...s, lot }));
+      if ($('#iprog')) $('#iprog').textContent = `Import en cours… ${++n} sur ${total}`;
+    });
+    let num = replace ? 0 : SP.reduce((m, s) => Math.max(m, s.num), 0);
+    const puts = [];
+    const vide = !SP.length; // téléphone vide : on garde les numéros d'origine
+    for (const [id, s] of [...plan.species].sort((x, y) => x[1].num - y[1].num)) {
+      if (s.cover != null) { if (newId.has(s.cover)) s.cover = newId.get(s.cover); else delete s.cover; }
+      const e = replace ? null : SP.find(x => x.id === spMap.get(id));
+      if (e) { // déjà là : la tienne est gardée, on complète seulement ce qui manque
+        const c = { ...e, doree: !!(e.doree || s.doree) };
+        for (const k of [...INFO_KEYS, 'danger', 'wiki']) if (!c[k] && s[k]) c[k] = s[k];
+        if (!(c.stats || []).length && s.stats.length) c.stats = s.stats;
+        if (s.firstSeen && (!c.firstSeen || s.firstSeen < c.firstSeen)) c.firstSeen = s.firstSeen;
+        puts.push(c);
+      } else if (replace) puts.push(s);
+      else if (used.has(id)) puts.push(vide ? s : { ...s, num: ++num });
+    }
+    await both((a, b) => {
+      const m = a.get('__import');
+      m.onsuccess = () => {
+        if (!m.result || m.result.lot !== lot) return a.transaction.abort();
+        if (replace) { a.clear(); oldIds.forEach(i => b.delete(i)); } else a.delete('__import');
+        puts.forEach(s => a.put(s)); ups.forEach(s => b.put(s));
+      };
+    });
+    const h = plan.head;
+    if (h.local && Array.isArray(h.local.especes) && (replace || !localData())) LS.set('local', { region: str(h.local.region, 60), lat: +h.local.lat || 0, lng: +h.local.lng || 0, date: +h.local.date || 0, especes: cleanLocal(h.local.especes) });
+    if (h.reg) LS.set('reg', true);
+    await load();
+    if (replace || !oldIds.length) LS.set('exp', { date: +h.date || Date.now(), max: maxId() });
+    closeSheet(); refresh(); fitAll();
+    toast(replace ? 'Collection remplacée.' : plan.dup === total ? 'Tout était déjà là : rien à ajouter.' : `Import terminé : ${plur(total - plan.dup, 'trouvaille')} en plus.`, true);
+  } catch {
+    await load(); // retire la copie inachevée
+    closeSheet(); refresh(); toast("L'import a raté (téléphone plein ?). Ta collection n'a pas été changée.");
+  } finally { importing = false; }
+}
 
 /* ---------- Photo ---------- */
 // Décode la photo une seule fois (avec des solutions de secours pour les vieux téléphones).
@@ -711,6 +945,7 @@ function storageFail(p, retry) {
   $('#retry').onclick = () => { closeSheet(); retry(); };
 }
 async function capture(file, fromGallery) {
+  if (importing) return toast("Attends la fin de l'import.");
   const tok = {}, old = pend; // old : photo ratée qu'on est en train de reprendre
   capToken = tok;
   sheet(`<div class="spin"></div><p style="text-align:center">Préparation de la photo…</p>`, () => { if (capToken === tok) capToken = null; dropPend(old); });
@@ -771,7 +1006,7 @@ function openMystery(sid) {
 // Dès qu'il y a du réseau, identifie les mystères tout seul (si l'IA est assez sûre d'elle).
 let resolving = false;
 async function autoResolve(manual) {
-  if (resolving || !LS.get('key', '') || !navigator.onLine) { if (manual && !navigator.onLine) toast('Pas de réseau pour le moment.'); return; }
+  if (resolving || importing || !LS.get('key', '') || !navigator.onLine) { if (manual && !navigator.onLine) toast('Pas de réseau pour le moment.'); return; }
   // Ceux où l'IA a déjà hésité attendent le choix du joueur (inutile de gâcher le quota gratuit).
   const list = mysteries().filter(s => !s.choix && !s.note);
   if (!list.length) { if (manual) toast("VivaDex hésite sur ces photos : ouvre-les pour choisir."); return; }
@@ -917,7 +1152,6 @@ ${INFO_FIELDS}}`;
 // Vérifie et nettoie la réponse : rien de bizarre n'entre dans la collection.
 function readAnswer(r) {
   if (!r || typeof r !== 'object' || Array.isArray(r)) throw fail('json');
-  const str = (v, n = 120) => typeof v === 'string' || typeof v === 'number' ? String(v).trim().slice(0, n) : '';
   const pct = v => Math.max(0, Math.min(100, Math.round(+v || 0)));
   const a = { etat: ['ok', 'floue', 'aucun'].includes(r.etat) ? r.etat : 'ok', raison: str(r.raison, 200) };
   if (a.etat !== 'ok') return a;
@@ -1048,6 +1282,7 @@ async function save(r) {
   endPend(p);
   closeSheet();
   refresh();
+  checkSpace(true);
   if (info) celebrate(info, true); else toast('Cette photo est déjà rangée.');
 }
 
@@ -1101,6 +1336,7 @@ if (!TEST && 'serviceWorker' in navigator && (location.protocol === 'https:' || 
 
 function refresh() {
   drawPins();
+  renderNotices();
   if ($('#v-dex').classList.contains('on')) renderDex();
   if ($('#v-profil').classList.contains('on')) renderProfile();
 }
@@ -1108,12 +1344,13 @@ function refresh() {
 initMap();
 const ready = load();
 route();
-ready.then(() => { refresh(); fitAll(); if (!TEST) setTimeout(() => autoResolve(false), 2000); });
+if (!LS.get('debut', 0)) LS.set('debut', Date.now());
+ready.then(() => { refresh(); fitAll(); checkSpace(SI.length > 0); if (!TEST) setTimeout(() => autoResolve(false), 2000); });
 if (TEST) {
   document.title = 'VivaDex (test)';
   window.__vd = {
     get SP() { return SP; }, get SI() { return SI; }, get pend() { return pend; }, get map() { return map; }, get layer() { return layer; },
-    db, DB_NAME, LS, CONF, readAnswer, forUpload, BADGES, ready, load, all, put, del, both, refresh, xpTotal, levelOf, mysteries, spSightings, spId, findSp, coverOf,
+    db, DB_NAME, LS, CONF, buildBackup, doExport, exportDue, checkSpace, planImport, applyImport, readAnswer, forUpload, BADGES, ready, load, all, put, del, both, refresh, xpTotal, levelOf, mysteries, spSightings, spId, findSp, coverOf,
     capture, autoResolve, openSpecies, openMystery, commit, mysteryPend, gemini, closeSheet, toast
   };
 }

@@ -187,6 +187,8 @@ a{color:var(--leaf)}
 .choices{display:grid;gap:10px;margin:12px 0}
 .choice{display:grid;grid-template-columns:minmax(0,1fr) auto;column-gap:10px;align-items:center;text-align:left;min-height:60px;padding:10px 14px;border-radius:14px;border:2px solid var(--line);background:var(--bg)}
 .choice b{font-size:17px}.choice .sci{grid-row:2;font-size:14px}.choice em{grid-column:2;grid-row:1/3;font-style:normal;font-weight:800;color:var(--mute)}
+.notice{background:var(--sun);color:#3b2a00;border-radius:18px;padding:14px 16px;margin:4px 0 12px}
+.notice p{margin:4px 0 0}.notice.bad{background:#b3261e;color:#fff}
 /* Mystères */
 .mysbox{background:var(--card);border-radius:18px;padding:12px 14px;margin:4px 0 12px;border:2px dashed var(--leaf)}
 .mys-top{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}
@@ -226,6 +228,7 @@ a{color:var(--leaf)}
       <option value="num">N° de découverte</option><option value="nom">Nom</option><option value="rar">Rareté</option><option value="vu">Le plus vu</option>
     </select></div>
   <div class="wrap">
+    <div class="notices"></div>
     <div id="mysbox"></div>
     <div id="localbox"></div>
     <input class="search" id="q" type="search" placeholder="Chercher (ex : renard, chêne…)" aria-label="Chercher">
@@ -237,6 +240,7 @@ a{color:var(--leaf)}
 <section class="view" id="v-profil">
   <div class="top"><h1>Profil</h1></div>
   <div class="wrap">
+    <div class="notices"></div>
     <div class="panel">
       <div class="lvl"><div class="ring" id="ring"><span id="lvlnum">1</span></div>
         <div style="flex:1"><h2 id="title" style="margin-bottom:4px">Promeneur</h2>
@@ -260,7 +264,8 @@ a{color:var(--leaf)}
       <p class="note">La clé reste uniquement sur ce téléphone. Ne la partage pas.</p>
     </div>
     <div class="panel"><h2>Sauvegarde</h2>
-      <p class="note" style="margin-top:0">Tes trouvailles sont gardées dans ce téléphone. Fais une sauvegarde de temps en temps (ou avant de changer de téléphone).</p>
+      <p class="note" style="margin-top:0">Tes trouvailles sont gardées dans ce téléphone. Fais une sauvegarde de temps en temps (ou avant de changer de téléphone). Le fichier contient tes photos, positions, XP et badges, mais jamais ta clé Gemini.</p>
+      <p class="note" id="saveinfo"></p>
       <div class="row"><button class="btn alt" id="export">Exporter</button><button class="btn alt" id="importbtn">Importer</button></div>
       <input type="file" id="importfile" accept="application/json,.json" class="hide">
     </div>

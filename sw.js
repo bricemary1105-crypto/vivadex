@@ -1,5 +1,5 @@
 // Garde l'appli disponible même avec peu de réseau.
-const CACHE = 'vivadex-v9';
+const CACHE = 'vivadex-v10';
 const SHELL = ['./', 'index.html', 'app.js', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png'];
 
 self.addEventListener('install', e => {
