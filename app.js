@@ -10,6 +10,7 @@ const LS = {
   set(k, v) { try { localStorage.setItem(LS_PRE + k, JSON.stringify(v)); return true; } catch { return false; } }
 };
 const DEFAULT_MODEL = 'gemini-flash-latest';
+const CONF = { timeout: 45000, sur: 75 }; // délai max de l'IA (ms) ; sous ce % de confiance, c'est le joueur qui choisit
 
 const CATS = [
   ['mammifere', 'Mammifères'], ['oiseau', 'Oiseaux'], ['reptile', 'Reptiles'], ['amphibien', 'Amphibiens'],
@@ -28,6 +29,19 @@ const INFO_FIELDS = `"taille": "taille moyenne adulte", "poids": "poids moyen ad
 "uicn": "statut UICN en français (ou « Non évalué », ou « Domestique »)", "description": "2 phrases de description", "anecdote": "un fait surprenant, 1 à 2 phrases",
 "stats": [exactement 5 objets {"nom": "...", "valeur": entier de 0 à 100}. Pour un animal : Force, Vitesse, Intelligence, Défense, Discrétion, notées en comparaison avec l'ensemble des animaux (ex : Crocodile du Nil Force 92, Coccinelle Force 3 mais Défense 45). Pour une plante ou un champignon : Taille, Résistance, Longévité, Toxicité, Croissance, notées en comparaison avec l'ensemble des plantes et champignons. Sois réaliste et cohérent.],
 "danger": {"niveau": "exactement une valeur parmi : aucun, attention, danger", "message": "si attention ou danger : conseil très court pour un enfant ou un promeneur (ex : « Venimeux : ne t'approche pas », « Toxique : ne le touche pas et ne le mange surtout pas », « Peut mordre »). Chaîne vide si aucun."}`;
+const INFO_KEYS = ['taille', 'poids', 'longevite', 'origine', 'habitat', 'alimentation', 'uicn', 'description', 'anecdote'];
+// Forme exacte de la réponse demandée à Gemini (JSON strict).
+const TXT = { type: 'STRING' }, oneOf = l => ({ type: 'STRING', enum: l }), obj = (p, r = Object.keys(p)) => ({ type: 'OBJECT', properties: p, required: r });
+const ID_SCHEMA = obj({
+  etat: oneOf(['ok', 'floue', 'aucun']), raison: TXT, nom: TXT, scientifique: TXT, race: TXT,
+  categorie: oneOf(CATS.map(c => c[0])), domestique: { type: 'BOOLEAN' }, confiance: { type: 'INTEGER' },
+  possibilites: { type: 'ARRAY', items: obj({ nom: TXT, scientifique: TXT, categorie: oneOf(CATS.map(c => c[0])), confiance: { type: 'INTEGER' } }) },
+  rarete: oneOf(Object.keys(RAR)), ...Object.fromEntries(INFO_KEYS.map(k => [k, TXT])),
+  stats: { type: 'ARRAY', items: obj({ nom: TXT, valeur: { type: 'INTEGER' } }) },
+  danger: obj({ niveau: oneOf(['aucun', 'attention', 'danger']), message: TXT })
+}, ['etat', 'nom', 'scientifique', 'race', 'categorie', 'confiance', 'possibilites', 'rarete']);
+const NOEAT = '<div class="danger d-attention noeat" role="note"><div><b>Ne jamais consommer sur base de l\'appli</b></div></div>';
+const noEat = cat => cat === 'plante' || cat === 'champignon' ? NOEAT : '';
 const cleanDanger = d => d && (d.niveau === 'attention' || d.niveau === 'danger') && d.message ? { niveau: d.niveau, message: String(d.message).slice(0, 220) } : null;
 // Niveaux de carte selon le nombre d'observations.
 const TIERS = [[25, 'or', 'Or'], [10, 'argent', 'Argent'], [5, 'bronze', 'Bronze']];
@@ -356,6 +370,7 @@ function openTodo(it) {
     <div class="big">À découvrir près de chez toi</div>
     <h2 class="dname" style="margin-top:4px">${esc(it.nom)}</h2><div class="sci">${esc(it.scientifique)}</div>
     <div class="row" style="align-items:center"><span class="rb r-${r}">${RAR[r].n}</span><span class="sub">${esc(CATN[it.categorie] || '')}</span></div>
+    ${noEat(it.categorie)}
     ${it.indice ? `<div class="panel" style="background:var(--bg);box-shadow:none;margin-top:14px"><b>Où le chercher ?</b><br>${esc(it.indice)}</div>` : ''}
     <div class="row"><button class="btn wide alt" id="closeS">Fermer</button></div>`);
   $('#closeS').onclick = closeSheet;
@@ -416,7 +431,7 @@ function openSpecies(id) {
     </div></div>
     <div class="row" style="justify-content:center;margin-top:14px"><span class="rb r-${esc(s.rarete)}">${esc(RAR[s.rarete]?.n || '')}</span></div>
     <p class="note" style="text-align:center;margin:6px 0 0">${nt ? `Encore ${nt[0] - sights.length} observation${nt[0] - sights.length > 1 ? 's' : ''} pour la carte ${nt[2]}.` : 'Carte au niveau maximum : Or !'}</p>
-    ${dg ? dangerBox(dg) : ''}
+    ${noEat(s.cat)}${dg ? dangerBox(dg) : ''}
     ${s.description ? `<p>${esc(s.description)}</p>` : ''}
     <div class="facts">${fact('Statut UICN', s.uicn, 1)}
       ${fact("Origine / répartition", s.origine, 1)}${fact('Habitat', s.habitat, 1)}${fact('Alimentation', s.alimentation, 1)}</div>
@@ -457,7 +472,7 @@ async function completeSpecies(s) {
 Réponds UNIQUEMENT avec un objet JSON, en français : {${INFO_FIELDS}}` }]);
     s.stats = cleanStats(r.stats);
     if (!s.danger) s.danger = cleanDanger(r.danger);
-    for (const k of ['taille', 'poids', 'longevite', 'origine', 'habitat', 'alimentation', 'uicn', 'description', 'anecdote']) if (!s[k] && r[k]) s[k] = String(r[k]);
+    for (const k of INFO_KEYS) if (!s[k] && r[k]) s[k] = String(r[k]);
     await saveSp(s);
     if (b && b.isConnected) openSpecies(s.id);
     refresh();
@@ -595,6 +610,16 @@ async function makeImages(file) {
   try { return { big: await out(1280, .82), thumb: await out(360, .75) }; }
   finally { if (src.close) src.close(); }
 }
+// Version réduite pour l'envoi à l'IA (1024 px au plus) : plus rapide et moins de données mobiles.
+async function forUpload(blob) {
+  try {
+    const b = await createImageBitmap(blob), k = Math.min(1, 1024 / Math.max(b.width, b.height));
+    const c = document.createElement('canvas'); c.width = Math.round(b.width * k); c.height = Math.round(b.height * k);
+    c.getContext('2d').drawImage(b, 0, 0, c.width, c.height); b.close();
+    const out = await new Promise(r => c.toBlob(r, 'image/jpeg', .8));
+    return out && out.size < blob.size ? out : blob;
+  } catch { return blob; }
+}
 // Lit la date et la position GPS cachées dans une photo JPEG (données EXIF), si elles y sont.
 async function readExif(file) {
   try {
@@ -686,21 +711,22 @@ function storageFail(p, retry) {
   $('#retry').onclick = () => { closeSheet(); retry(); };
 }
 async function capture(file, fromGallery) {
-  const tok = {};
+  const tok = {}, old = pend; // old : photo ratée qu'on est en train de reprendre
   capToken = tok;
-  sheet(`<div class="spin"></div><p style="text-align:center">Préparation de la photo…</p>`, () => { if (capToken === tok) capToken = null; });
+  sheet(`<div class="spin"></div><p style="text-align:center">Préparation de la photo…</p>`, () => { if (capToken === tok) capToken = null; dropPend(old); });
   let imgs, exif = null;
   try { [imgs, exif] = await Promise.all([makeImages(file), fromGallery ? readExif(file) : null]); }
   catch { if (capToken === tok) { capToken = null; closeSheet(); toast("Impossible de lire cette photo. Essaie avec une autre."); } return; }
   if (capToken !== tok) return; // annulé pendant la préparation
   capToken = null;
+  if (old) discard(old); // la nouvelle photo est lisible : elle remplace la ratée
   let date = Date.now(), posP;
   if (fromGallery) {
     date = (exif && exif.date) || file.lastModified || Date.now();
     // Vieille photo sans GPS : on ne met pas la position actuelle, elle serait fausse.
     posP = exif && exif.pos ? Promise.resolve(exif.pos) : Date.now() - date < 30 * 60 * 1000 ? getPos() : Promise.resolve(null);
   } else posP = getPos();
-  pend = { big: imgs.big, thumb: imgs.thumb, date, posP, preview: URL.createObjectURL(imgs.thumb), fresh: true, rec: null };
+  pend = { big: imgs.big, thumb: imgs.thumb, date, posP, preview: URL.createObjectURL(imgs.thumb), fresh: true, rec: null, fromGallery };
   pend.saved = saveDraft(pend);
   if (!LS.get('key', '')) return noKey();
   if (!navigator.onLine) return keepMystery();
@@ -726,10 +752,13 @@ function openMystery(sid) {
   sheet(`<img class="hero" src="${img}" alt="">
     <div class="big">Mystère à identifier</div>
     <p style="margin:4px 0">Photo du ${esc(fmtDate(s.date))}${s.lat != null ? '' : ' (sans position GPS)'}.</p>
-    <div class="row">${LS.get('key', '') ? '<button class="btn sun" id="mid">Identifier maintenant</button>' : ''}<button class="btn alt" id="mname">Écrire le nom moi-même</button></div>
+    ${s.note ? `<p>${esc(s.note)}</p>` : ''}
+    ${s.choix && s.choix.length ? `${s.choix.some(c => noEat(c.categorie)) ? NOEAT : ''}<p style="margin:10px 0 0"><b>VivaDex hésite. C'est lequel ?</b></p>${choiceBtns(s.choix)}` : ''}
+    <div class="row">${LS.get('key', '') ? `<button class="btn sun" id="mid">${s.choix || s.note ? "Relancer l'analyse" : 'Identifier maintenant'}</button>` : ''}<button class="btn alt" id="mname">Écrire le nom moi-même</button></div>
     <div class="row"><button class="btn alt" id="mx">Fermer</button><button class="btn" style="background:#b3261e" id="mdel">Supprimer</button></div>`, null, [img]);
   const go = fn => { pend = mysteryPend(s); fn(); };
   if ($('#mid')) $('#mid').onclick = () => go(() => navigator.onLine ? identify() : keepMystery());
+  onChoice(s.choix, c => LS.get('key', '') ? go(() => navigator.onLine ? identify(c) : keepMystery()) : toast('Ajoute ta clé Gemini dans Profil.'));
   $('#mname').onclick = () => go(manualForm);
   $('#mx').onclick = closeSheet;
   $('#mdel').onclick = async () => {
@@ -743,8 +772,9 @@ function openMystery(sid) {
 let resolving = false;
 async function autoResolve(manual) {
   if (resolving || !LS.get('key', '') || !navigator.onLine) { if (manual && !navigator.onLine) toast('Pas de réseau pour le moment.'); return; }
-  const list = mysteries();
-  if (!list.length) return;
+  // Ceux où l'IA a déjà hésité attendent le choix du joueur (inutile de gâcher le quota gratuit).
+  const list = mysteries().filter(s => !s.choix && !s.note);
+  if (!list.length) { if (manual) toast("VivaDex hésite sur ces photos : ouvre-les pour choisir."); return; }
   resolving = true;
   if (manual) toast(`J'identifie ${list.length} mystère${list.length > 1 ? 's' : ''}…`);
   let solved = 0, left = 0;
@@ -755,14 +785,14 @@ async function autoResolve(manual) {
     try {
       const r = await askGemini(p);
       URL.revokeObjectURL(p.preview);
-      if (r && r.trouve && (+r.confiance || 0) >= 60) {
+      if (r.etat === 'ok' && r.confiance >= CONF.sur) {
         if (pend && pend.rec === s) continue;
         const info = await commit(r, p);
         if (info) { solved++; celebrate(info, false, 'Mystère résolu : '); }
-      } else left++;
+      } else { left++; await remember(p, r); }
     } catch (e) {
       URL.revokeObjectURL(p.preview);
-      if (manual) toast(e.message);
+      if (manual) toast(e.code ? e.message : "Impossible d'enregistrer. Le téléphone est peut-être plein.");
       if (e.code === 'json') { left++; continue; } // une réponse ratée ne bloque pas les autres mystères
       break;
     }
@@ -778,7 +808,7 @@ function noKey() {
     <h2 style="margin:14px 0 6px">Ajoute ta clé Gemini</h2>
     <p>Pour que VivaDex devine tout seul ce que tu as photographié, il faut une clé gratuite. Ça prend 2 minutes, c'est expliqué dans Profil.</p>
     <div class="row"><button class="btn sun" id="gokey">Ajouter ma clé</button><button class="btn alt" id="manual">Écrire le nom moi-même</button></div>`, () => dropPend(p));
-  $('#gokey').onclick = () => { closeSheet(); nav('profil').then(() => setTimeout(() => $('#key').focus(), 200)); };
+  $('#gokey').onclick = goKey;
   $('#manual').onclick = manualForm;
 }
 function manualForm() {
@@ -801,22 +831,67 @@ const noLabel = p => p.fresh ? 'Ne pas garder' : 'Annuler';
 const refuse = p => { discard(p); closeSheet(); };
 async function identify(hint) {
   const p = pend;
+  hint = typeof hint === 'string' ? hint : '';
   sheet(`<img class="hero" src="${p.preview}" alt=""><div class="spin"></div><p style="text-align:center"><b>VivaDex analyse ta photo…</b></p>`, () => dropPend(p));
   pend = p;
   let res;
   try { res = await askGemini(p, hint); }
   catch (e) {
     if (pend !== p) return;
-    if (e.offline) return keepMystery();
-    sheet(`<img class="hero" src="${p.preview}" alt=""><h2 style="margin:14px 0 6px">Oups</h2><p>${esc(e.message)}</p>
-      <div class="row"><button class="btn" id="retry">Réessayer</button><button class="btn alt" id="manual">Écrire le nom moi-même</button></div>`, () => dropPend(p));
+    if (e.code === 'offline') return keepMystery();
+    sheet(`<img class="hero" src="${p.preview}" alt=""><h2 style="margin:14px 0 6px">Oups</h2><p>${esc(e.message)}</p><p class="note">Ta photo est gardée, tu ne perds rien.</p>
+      <div class="row">${e.code === 'cle' ? '<button class="btn sun" id="gokey">Vérifier ma clé</button>' : '<button class="btn sun" id="retry">Réessayer</button>'}<button class="btn alt" id="manual">Écrire le nom moi-même</button></div>
+      <div class="row"><button class="btn alt" id="later">Garder pour plus tard</button></div>`, () => dropPend(p));
     pend = p;
-    $('#retry').onclick = () => identify(hint);
+    if ($('#retry')) $('#retry').onclick = () => identify(hint);
+    if ($('#gokey')) $('#gokey').onclick = goKey;
     $('#manual').onclick = manualForm;
+    $('#later').onclick = closeSheet;
     return;
   }
+  if (!hint) await remember(p, res);
   if (pend !== p) return;
-  showResult(res);
+  if (res.etat !== 'ok') showBad(res);
+  else if (!hint && res.confiance < CONF.sur) showChoices(res);
+  else showResult(res);
+}
+const goKey = () => { closeSheet(); nav('profil').then(() => setTimeout(() => $('#key').focus(), 200)); };
+// Note sur la photo ce que l'IA a hésité à dire, pour le retrouver si on ferme.
+async function remember(p, r) {
+  await p.saved;
+  const s = p.rec;
+  if (!s || p.gone || !s.pending) return;
+  delete s.choix; delete s.note;
+  if (r.etat !== 'ok') s.note = badText(r);
+  else if (r.confiance < CONF.sur) s.choix = r.possibilites;
+  await put('sightings', s).catch(() => {});
+}
+const badText = r => r.etat === 'floue' ? 'La photo est trop floue pour reconnaître quelque chose.' : "Je ne vois pas d'être vivant sur cette photo.";
+// Photo floue ou sans être vivant : on propose de la reprendre, aucune carte n'est créée.
+function showBad(r) {
+  const p = pend;
+  sheet(`<img class="hero" src="${p.preview}" alt=""><h2 style="margin:14px 0 6px">${r.etat === 'floue' ? 'Photo trop floue' : "Pas d'être vivant"}</h2>
+    <p>${esc(badText(r))}${r.raison ? ' ' + esc(r.raison) : ''}</p><p class="note">Astuce : approche-toi doucement, place l'animal ou la plante au centre et tiens le téléphone bien stable.</p>
+    <div class="row"><button class="btn sun wide" id="again">Reprendre la photo</button></div>
+    <div class="row"><button class="btn alt" id="cx">${noLabel(p)}</button><button class="btn alt" id="fix">Je sais ce que c'est</button></div>`, () => dropPend(p));
+  pend = p;
+  $('#again').onclick = () => $(p.fromGallery ? '#gal' : '#cam').click();
+  $('#cx').onclick = () => refuse(p);
+  $('#fix').onclick = () => correct(r);
+}
+const choiceBtns = l => `<div class="choices">${l.map((c, i) => `<button class="choice" data-choix="${i}"><b>${esc(c.nom)}</b><span class="sci">${esc(c.scientifique)}</span>${c.confiance ? `<em>${c.confiance} %</em>` : ''}</button>`).join('')}</div>`;
+const onChoice = (l, fn) => document.querySelectorAll('#sheetbody [data-choix]').forEach(b => b.onclick = () => { const c = l[+b.dataset.choix]; fn(c.nom + (c.scientifique ? ` (${c.scientifique})` : ''), c); });
+// Confiance trop basse : le joueur choisit parmi 3 espèces.
+function showChoices(r) {
+  const p = pend;
+  sheet(`${r.possibilites.some(c => noEat(c.categorie)) ? NOEAT : ''}<img class="hero" src="${p.preview}" alt="">
+    <h2 style="margin:14px 0 4px">J'hésite… c'est lequel ?</h2><p class="note" style="margin:0">Je ne suis sûr qu'à ${r.confiance} %. Regarde bien et choisis.</p>
+    ${choiceBtns(r.possibilites)}
+    <div class="row"><button class="btn alt" id="fix">Aucun des trois</button><button class="btn alt" id="cx">${noLabel(p)}</button></div>`, () => dropPend(p));
+  pend = p;
+  onChoice(r.possibilites, (txt, c) => slug(c.nom) === slug(r.nom) ? showResult(r) : identify(txt));
+  $('#fix').onclick = () => correct({ possibilites: [] });
+  $('#cx').onclick = () => refuse(p);
 }
 
 async function askGemini(p, hint) {
@@ -826,37 +901,49 @@ async function askGemini(p, hint) {
   ctx.push(`Mois : ${new Date(p.date).toLocaleString('fr-FR', { month: 'long' })}.`);
   if (hint) ctx.push(`L'utilisateur indique qu'il s'agit de : « ${hint} ». Fais-lui confiance si c'est plausible et donne les infos pour cet être vivant.`);
   const prompt = `Tu es un naturaliste expert. Identifie l'être vivant principal de cette photo (animal, plante ou champignon) le plus précisément possible : l'espèce exacte, et pour un animal domestique ou d'élevage la race précise (ex : Berger allemand, Maine coon, Frisonne). ${ctx.join(' ')}
+Sois honnête sur ta confiance : si plusieurs espèces se ressemblent, baisse-la. Ne devine pas sur une photo floue. Un dessin, une peluche, une statue ou un écran n'est pas un être vivant.
 Réponds UNIQUEMENT avec un objet JSON, en français :
-{"trouve": true ou false, "raison": "si trouve=false, explication courte",
+{"etat": "ok, floue (photo trop floue, trop sombre ou sujet trop loin pour être reconnu) ou aucun (pas d'être vivant)", "raison": "si etat n'est pas ok : explication courte",
 "nom": "nom commun en français (pour un animal domestique : le nom de la race)", "scientifique": "nom latin binomial de l'espèce",
 "race": "race ou variété si domestique, sinon chaîne vide",
 "categorie": "exactement une valeur parmi : mammifere, oiseau, reptile, amphibien, poisson, insecte, arachnide, invertebre, plante, champignon",
-"domestique": true ou false, "confiance": nombre de 0 à 100, "autres": ["2 ou 3 autres possibilités, noms communs"],
+"domestique": true ou false, "confiance": entier de 0 à 100,
+"possibilites": [exactement 3 espèces possibles, de la plus à la moins probable, la première étant ta réponse : {"nom": "nom commun français", "scientifique": "nom latin", "categorie": "même liste", "confiance": entier de 0 à 100}],
 "rarete": "exactement une valeur parmi : commune, peu-commune, rare, legendaire — à quel point c'est rare de le croiser pour un promeneur à cet endroit (legendaire = exceptionnel, très menacé ou presque introuvable)",
 ${INFO_FIELDS}}`;
-  const data = (await blobToData(p.big)).split(',')[1];
-  return gemini([{ inline_data: { mime_type: 'image/jpeg', data } }, { text: prompt }]);
+  const data = (await blobToData(await forUpload(p.big || p.thumb))).split(',')[1];
+  return readAnswer(await gemini([{ inline_data: { mime_type: 'image/jpeg', data } }, { text: prompt }], ID_SCHEMA));
+}
+// Vérifie et nettoie la réponse : rien de bizarre n'entre dans la collection.
+function readAnswer(r) {
+  if (!r || typeof r !== 'object' || Array.isArray(r)) throw fail('json');
+  const str = (v, n = 120) => typeof v === 'string' || typeof v === 'number' ? String(v).trim().slice(0, n) : '';
+  const pct = v => Math.max(0, Math.min(100, Math.round(+v || 0)));
+  const a = { etat: ['ok', 'floue', 'aucun'].includes(r.etat) ? r.etat : 'ok', raison: str(r.raison, 200) };
+  if (a.etat !== 'ok') return a;
+  a.nom = str(r.nom, 80); a.scientifique = str(r.scientifique, 80); a.race = str(r.race, 80);
+  if (!a.nom) a.nom = a.race || a.scientifique;
+  if (!a.nom) throw fail('json');
+  a.categorie = CATN[r.categorie] ? r.categorie : 'invertebre';
+  a.rarete = RAR[r.rarete] ? r.rarete : 'commune';
+  a.domestique = r.domestique === true; a.confiance = pct(r.confiance);
+  for (const k of INFO_KEYS) a[k] = str(r[k], 600);
+  a.stats = cleanStats(r.stats); a.danger = cleanDanger(r.danger);
+  const vus = new Set();
+  a.possibilites = [{ nom: a.nom, scientifique: a.scientifique, categorie: a.categorie, confiance: a.confiance }, ...(Array.isArray(r.possibilites) ? r.possibilites : [])]
+    .map(x => ({ nom: str(x && x.nom, 80), scientifique: str(x && x.scientifique, 80), categorie: CATN[x && x.categorie] ? x.categorie : a.categorie, confiance: pct(x && x.confiance) }))
+    .filter(x => x.nom && !vus.has(slug(x.nom)) && vus.add(slug(x.nom))).slice(0, 3);
+  return a;
 }
 
 function showResult(r) {
   const p = pend;
-  if (!r || !r.trouve) {
-    sheet(`<img class="hero" src="${p.preview}" alt=""><h2 style="margin:14px 0 6px">Je ne vois pas d'être vivant</h2>
-      <p>${esc(r && r.raison || "Essaie une photo plus nette, avec l'animal ou la plante bien au centre.")}</p>
-      <div class="row"><button class="btn alt" id="cx">${noLabel(p)}</button><button class="btn" id="fix">Je sais ce que c'est</button></div>`, () => dropPend(p));
-    pend = p;
-    $('#cx').onclick = () => refuse(p);
-    $('#fix').onclick = () => correct(r);
-    return;
-  }
-  if (!RAR[r.rarete]) r.rarete = 'commune';
-  if (!CATN[r.categorie]) r.categorie = 'invertebre';
   const known = findSp(r);
   const dg = cleanDanger(r.danger);
-  sheet(`${dg ? dangerBox(dg) : ''}<img class="hero" src="${p.preview}" alt="">
+  sheet(`${noEat(r.categorie)}${dg ? dangerBox(dg) : ''}<img class="hero" src="${p.preview}" alt="">
     <div class="big">${known ? `Déjà dans ton VivaDex (vu ${spSightings(known.id).length} fois)` : 'Nouvelle espèce !'}</div>
     <h2 class="dname" style="margin-top:4px">${esc(r.nom)}</h2>
-    <div class="sci">${esc(r.scientifique)}</div>
+    <div class="sci">${esc(r.scientifique)}${r.race && r.race !== r.nom ? ' · ' + esc(r.race) : ''}</div>
     <div class="row" style="align-items:center"><span class="rb r-${esc(r.rarete)}">${esc(RAR[r.rarete].n)}</span>
       <span class="sub">${esc(CATN[r.categorie])} · sûr à ${Math.round(+r.confiance || 0)} %</span></div>
     ${r.description ? `<p>${esc(r.description)}</p>` : ''}
@@ -869,7 +956,7 @@ function showResult(r) {
 }
 function correct(r) {
   const p = pend;
-  const alts = (r && Array.isArray(r.autres) ? r.autres : []).slice(0, 4);
+  const alts = (r && r.possibilites || []).map(x => x.nom).filter(n => slug(n) !== slug(r.nom));
   sheet(`<h2 style="margin-bottom:6px">C'est quoi alors ?</h2>
     ${alts.length ? `<p class="note">Peut-être :</p><div class="chips" id="alts">${alts.map(a => `<button class="chip" data-a="${esc(a)}">${esc(a)}</button>`).join('')}</div>` : ''}
     <label class="f" for="hn">Ou écris le nom</label><input class="i" id="hn" placeholder="ex : Crocodile du Nil">
@@ -916,7 +1003,7 @@ async function commit(r, p) {
   const neuf = !s;
   if (neuf) s = { date: p.date, lat: null, lng: null, acc: null, photo: p.big, thumb: p.thumb };
   if (gps && s.lat == null) Object.assign(s, { lat: gps.lat, lng: gps.lng, acc: gps.acc });
-  s.speciesId = id; delete s.pending;
+  s.speciesId = id; delete s.pending; delete s.choix; delete s.note;
   try {
     // L'espèce et la photo sont écrites ensemble : jamais l'une sans l'autre.
     const key = await both((a, b) => { if (isNew) a.put(sp); return b.put(s); });
@@ -965,35 +1052,45 @@ async function save(r) {
 }
 
 /* ---------- Gemini ---------- */
-async function gemini(parts) {
+const ERR = {
+  offline: 'Pas de connexion internet. Réessaie quand tu as du réseau.',
+  delai: "L'IA met trop longtemps à répondre. Le réseau est sûrement trop lent ici.",
+  cle: 'Ta clé Gemini ne marche pas. Vérifie-la dans Profil.',
+  quota: "Tu as atteint la limite gratuite de Gemini. Attends une minute, ou réessaie demain si ça continue.",
+  serveur: 'Gemini est surchargé. Réessaie dans quelques secondes.',
+  json: "La réponse de l'IA est illisible. Réessaie.",
+  refus: "L'IA a refusé d'analyser cette photo. Essaie avec une autre.",
+  modele: `Le modèle indiqué n'existe pas. Remets « ${DEFAULT_MODEL} » dans Profil.`,
+  autre: "Gemini a renvoyé une erreur. Réessaie plus tard."
+};
+const fail = code => Object.assign(new Error(ERR[code]), { code });
+async function gemini(parts, schema) {
   const key = LS.get('key', ''), model = LS.get('model', DEFAULT_MODEL) || DEFAULT_MODEL;
-  let r;
-  const ctl = new AbortController(), tm = setTimeout(() => ctl.abort(), 60000);
+  if (!/^[\x21-\x7e]+$/.test(key)) throw fail('cle'); // espace ou « … » copié avec la clé
+  const ctl = new AbortController(), tm = setTimeout(() => ctl.abort(), CONF.timeout);
+  const generationConfig = { responseMimeType: 'application/json', temperature: 0.2 };
+  if (schema) generationConfig.responseSchema = schema;
+  let r, body;
   try {
     r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
       method: 'POST', signal: ctl.signal,
       headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
-      body: JSON.stringify({ contents: [{ role: 'user', parts }], generationConfig: { responseMimeType: 'application/json', temperature: 0.2 } })
+      body: JSON.stringify({ contents: [{ role: 'user', parts }], generationConfig })
     });
-  } catch {
-    const e = new Error(ctl.signal.aborted ? 'Le réseau est trop lent. Réessaie plus tard.' : 'Pas de connexion internet. Réessaie quand tu as du réseau.');
-    e.offline = true; throw e;
-  } finally { clearTimeout(tm); }
+    body = await r.text();
+  } catch { throw fail(ctl.signal.aborted ? 'delai' : 'offline'); }
+  finally { clearTimeout(tm); }
+  let j = null;
+  try { j = JSON.parse(body); } catch {}
   if (!r.ok) {
-    let msg = '';
-    try { msg = (await r.json()).error?.message || ''; } catch {}
-    if (r.status === 400 && /key/i.test(msg)) throw new Error('Ta clé Gemini ne marche pas. Vérifie-la dans Profil.');
-    if (r.status === 403) throw new Error("Ta clé Gemini est refusée. Vérifie-la dans Profil.");
-    if (r.status === 404) throw new Error(`Le modèle « ${model} » n'existe pas. Remets « ${DEFAULT_MODEL} » dans Profil.`);
-    if (r.status === 429) throw new Error('Limite gratuite atteinte pour le moment. Réessaie dans un peu.');
-    if (r.status >= 500) throw new Error('Gemini est surchargé. Réessaie dans quelques secondes.');
-    throw new Error('Erreur Gemini : ' + (msg || r.status));
+    if (r.status === 401 || r.status === 403 || (r.status === 400 && /api.?key/i.test(body))) throw fail('cle');
+    if (r.status === 400 && schema) return gemini(parts); // modèle qui n'accepte pas le format strict : le texte de la demande suffit
+    throw fail(r.status === 429 ? 'quota' : r.status === 404 ? 'modele' : r.status >= 500 ? 'serveur' : 'autre');
   }
-  const bad = () => Object.assign(new Error("Réponse de Gemini illisible. Réessaie."), { code: 'json' });
-  let j;
-  try { j = await r.json(); } catch { throw bad(); }
+  if (!j) throw fail('json');
+  if (j.promptFeedback?.blockReason || /SAFETY|PROHIBITED|BLOCKLIST/.test(j.candidates?.[0]?.finishReason || '')) throw fail('refus');
   const txt = (j.candidates?.[0]?.content?.parts || []).filter(x => !x.thought).map(x => x.text || '').join('').replace(/^```(json)?|```$/g, '').trim();
-  try { return JSON.parse(txt); } catch { throw bad(); }
+  try { return JSON.parse(txt); } catch { throw fail('json'); }
 }
 
 /* ---------- Installation & démarrage ---------- */
@@ -1016,7 +1113,7 @@ if (TEST) {
   document.title = 'VivaDex (test)';
   window.__vd = {
     get SP() { return SP; }, get SI() { return SI; }, get pend() { return pend; }, get map() { return map; }, get layer() { return layer; },
-    db, DB_NAME, LS, BADGES, ready, load, all, put, del, both, refresh, xpTotal, levelOf, mysteries, spSightings, spId, findSp, coverOf,
+    db, DB_NAME, LS, CONF, readAnswer, forUpload, BADGES, ready, load, all, put, del, both, refresh, xpTotal, levelOf, mysteries, spSightings, spId, findSp, coverOf,
     capture, autoResolve, openSpecies, openMystery, commit, mysteryPend, gemini, closeSheet, toast
   };
 }

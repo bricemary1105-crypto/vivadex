@@ -105,6 +105,57 @@ test('bugs : un même mystère ne peut pas être compté deux fois', async () =>
   ok(await V.commit(fiche(), a)); eq(await V.commit(fiche({ nom: 'Loup gris', scientifique: 'Canis lupus' }), b), null); eq([V.SP.length, V.SI.length], [1, 1]);
 });
 
+/* ===== Étape 2 : reconnaissance ===== */
+const attendFeuille = s => until(() => q(s), s);
+test('IA : la demande contient le format strict, et pas la clé dans l\'adresse', async () => {
+  await neuf(); await photo(); await attendFeuille('#ok'); const a = IA.appels[0], g = a.body.generationConfig;
+  eq(g.responseMimeType, 'application/json'); for (const k of ['nom', 'scientifique', 'race', 'confiance', 'possibilites']) ok(g.responseSchema.required.includes(k), k);
+  ok(!a.url.includes('CLE-DE-TEST')); eq(a.headers['x-goog-api-key'], 'CLE-DE-TEST');
+});
+test('IA : la photo est réduite à 1024 px avant l\'envoi', async () => {
+  await neuf(); await photo('cam', await image(3000, 2000)); await attendFeuille('#ok');
+  const d = IA.appels[0].body.contents[0].parts[0].inline_data.data, b = await createImageBitmap(await (await fetch('data:image/jpeg;base64,' + d)).blob()); eq([b.width, b.height], [1024, 682]);
+});
+test('IA : sous 75 %, trois choix, et le 1er est accepté sans nouvel appel', async () => {
+  await neuf(); IA.rep = fiche({ confiance: 74 }); await photo(); await attendFeuille('.choice'); eq(D.querySelectorAll('.choice').length, 3); ok(!q('#ok'));
+  tap('[data-choix="0"]'); await attendFeuille('#ok'); eq(IA.appels.length, 1);
+});
+test('IA : choisir une autre espèce demande sa fiche puis l\'ajoute', async () => {
+  await neuf(); IA.rep = n => n === 1 ? fiche({ confiance: 50 }) : fiche({ nom: 'Loup gris', scientifique: 'Canis lupus', confiance: 60 });
+  await photo(); await attendFeuille('.choice'); tap('[data-choix="2"]'); await attendFeuille('#ok'); tap('#ok'); await until(() => V.SP.length === 1, 'ajout'); eq(V.SP[0].nom, 'Loup gris');
+});
+test('IA : à 75 %, réponse acceptée directement', async () => { await neuf(); IA.rep = fiche({ confiance: 75 }); await photo(); await attendFeuille('#ok'); ok(!q('.choice')); });
+for (const [etat, mot] of [['floue', 'floue'], ['aucun', "Pas d'être vivant"]]) test(`IA : photo « ${etat} », reprise proposée et aucune carte`, async () => {
+  await neuf(); IA.rep = { etat, raison: 'Test.', nom: '', scientifique: '' }; await photo(); await attendFeuille('#again'); ok(txt('#sheetbody').includes(mot));
+  IA.rep = fiche(); await photo(); await attendFeuille('#ok'); await W(200); const b = await base(); eq([b.sp.length, b.si.length], [0, 1], 'la photo ratée est remplacée');
+});
+const erreurs = [
+  ['clé invalide (400)', { status: 400, msg: 'API key not valid' }, 'clé Gemini ne marche pas'], ['clé refusée (401)', { status: 401 }, 'clé Gemini ne marche pas'], ['clé refusée (403)', { status: 403 }, 'clé Gemini ne marche pas'],
+  ['quota dépassé (429)', { status: 429 }, 'limite gratuite'], ['serveur surchargé (503)', { status: 503 }, 'surchargé'], ['modèle inconnu (404)', { status: 404 }, 'modèle'],
+  ['délai dépassé', { delay: 3000 }, 'trop longtemps'], ['réponse illisible', { rep: 'pas du json {' }, 'illisible'], ['réponse vide', { mode: 'brut', brut: '' }, 'illisible'],
+  ['réponse sans nom', { rep: { etat: 'ok', nom: '', scientifique: '' } }, 'illisible'], ['photo refusée', { mode: 'brut', brut: '{"promptFeedback":{"blockReason":"SAFETY"}}' }, 'refusé']
+];
+for (const [nom, conf, mot] of erreurs) test('erreur : ' + nom + ', message clair et photo gardée', async () => {
+  await neuf(); V.CONF.timeout = 400; Object.assign(IA, conf); await photo(); await attendFeuille('#later');
+  ok(txt('#sheetbody').includes(mot), 'message : ' + txt('#sheetbody')); tap('#later'); await until(() => V.mysteries().length === 1, 'photo gardée'); const b = await base(); eq([b.sp.length, b.si.length, b.si[0].photo.size > 0], [0, 1, true]);
+});
+test('erreur : coupure réseau, photo gardée en mystère', async () => { await neuf(); IA.mode = 'coupure'; await photo(); await until(() => V.mysteries().length === 1, 'mystère'); ok(toasts().includes('Pas de réseau')); });
+test('erreur : clé avec un caractère interdit', async () => { await neuf(); V.LS.set('key', 'abc…'); await photo(); await attendFeuille('#gokey'); eq(IA.appels.length, 0); ok(txt('#sheetbody').includes('clé')); });
+test('erreur : format strict refusé, deuxième essai sans lui', async () => {
+  await neuf(); IA.status = 400; IA.msg = 'schema'; const vrai = F.fetch; F.fetch = async (u, o) => { const r = await vrai(u, o); IA.status = 200; return r; };
+  await photo(); await attendFeuille('#ok'); eq([IA.appels.length, 'responseSchema' in IA.appels[1].body.generationConfig], [2, false]);
+});
+for (const c of ['champignon', 'plante']) test(`sécurité : avertissement « ne jamais consommer » pour ${c}`, async () => {
+  const phrase = "Ne jamais consommer sur base de l'appli"; await neuf(); IA.rep = fiche({ nom: 'Test ' + c, scientifique: 'Testus ' + c, categorie: c, confiance: 60 });
+  await photo(); await attendFeuille('.choice'); ok(txt('#sheetbody').includes(phrase), 'choix'); tap('[data-choix="0"]'); await attendFeuille('#ok'); ok(txt('#sheetbody').includes(phrase), 'résultat');
+  tap('#ok'); await until(() => V.SP.length === 1 && !V.pend, 'ajout'); await W(600); V.openSpecies(V.SP[0].id); ok(txt('#sheetbody').includes(phrase), 'fiche');
+});
+test('mystères : l\'IA hésite, le mystère garde les 3 choix et n\'est pas renvoyé en boucle', async () => {
+  await neuf(); reseau(false); await photo(); await until(() => V.mysteries().length === 1, 'mystère'); reseau(true); IA.rep = fiche({ confiance: 40 });
+  await V.autoResolve(false); await V.autoResolve(false); eq(IA.appels.length, 1); V.openMystery(V.SI[0].id); eq(D.querySelectorAll('.choice').length, 3);
+  tap('[data-choix="0"]'); await attendFeuille('#ok'); tap('#ok'); await until(() => V.SP.length === 1, 'ajout'); eq(V.mysteries().length, 0);
+});
+
 /* ----- lancement ----- */
 (async () => {
   const seul = new URLSearchParams(location.search).get('seul') || '', out = document.getElementById('out'), res = { ok: 0, ko: [] };

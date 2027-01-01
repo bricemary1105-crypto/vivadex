@@ -183,6 +183,10 @@ a{color:var(--leaf)}
 .tc-warn svg{width:20px;height:20px}.warn-dot svg{width:16px;height:16px}
 .w-danger{background:#b3261e;color:#fff}.w-attention{background:#f59e0b;color:#2a1a00}
 .tc:not(.doree) .tc-warn{top:8px}
+.noeat{font-size:16px}
+.choices{display:grid;gap:10px;margin:12px 0}
+.choice{display:grid;grid-template-columns:minmax(0,1fr) auto;column-gap:10px;align-items:center;text-align:left;min-height:60px;padding:10px 14px;border-radius:14px;border:2px solid var(--line);background:var(--bg)}
+.choice b{font-size:17px}.choice .sci{grid-row:2;font-size:14px}.choice em{grid-column:2;grid-row:1/3;font-style:normal;font-weight:800;color:var(--mute)}
 /* Mystères */
 .mysbox{background:var(--card);border-radius:18px;padding:12px 14px;margin:4px 0 12px;border:2px dashed var(--leaf)}
 .mys-top{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}
@@ -246,10 +250,10 @@ a{color:var(--leaf)}
       <ol class="steps">
         <li>Ouvre <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">aistudio.google.com/apikey</a> et connecte-toi avec ton compte Google.</li>
         <li>Appuie sur « Create API key » (Créer une clé).</li>
-        <li>Copie la clé (elle commence par « AIza… ») et colle-la ici.</li>
+        <li>Copie la clé (elle commence par « AIza » ou « AQ. ») et colle-la ici.</li>
       </ol>
       <label class="f" for="key">Ta clé Gemini</label>
-      <input class="i" id="key" type="password" autocomplete="off" placeholder="AIza…">
+      <input class="i" id="key" type="password" autocomplete="off" placeholder="Colle ta clé ici">
       <label class="f" for="model">Modèle (laisse par défaut)</label>
       <input class="i" id="model" type="text" autocomplete="off">
       <div class="row"><button class="btn" id="savekey">Enregistrer</button><button class="btn alt" id="testkey">Tester la clé</button></div>
